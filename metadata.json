@@ -1,0 +1,8 @@
+{
+  "name": "Lexicon",
+  "description": "Local-first, offline-capable PDF active-recall study workspace with virtualized PDF reading, hybrid RAG, Cornell notes, SM-2 spaced repetition, and adaptive MCQ quizzes.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

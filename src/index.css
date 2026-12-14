@@ -1,0 +1,188 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-serif: "Source Serif 4", Georgia, serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --color-metro-bg: var(--metro-bg);
+  --color-metro-surface: var(--metro-surface);
+  --color-metro-surface-alt: var(--metro-surface-alt);
+  --color-metro-border: var(--metro-border);
+  --color-metro-ink: var(--metro-ink);
+  --color-metro-muted: var(--metro-muted);
+  --color-metro-accent: var(--metro-accent);
+  --color-metro-accent-ink: var(--metro-accent-ink);
+  --color-metro-accent-soft: var(--metro-accent-soft);
+  --color-metro-danger: var(--metro-danger);
+  --color-metro-success: var(--metro-success);
+  --color-metro-warn: var(--metro-warn);
+}
+
+:root,
+[data-theme="high-contrast-light"] {
+  --metro-bg: #ffffff;
+  --metro-surface: #f5f6f8;
+  --metro-surface-alt: #eaedf2;
+  --metro-border: #c5ccd6;
+  --metro-ink: #0a0c10;
+  --metro-muted: #4a5464;
+  --metro-accent: #0047cc;
+  --metro-accent-ink: #ffffff;
+  --metro-accent-soft: rgba(0, 71, 204, 0.11);
+  --metro-danger: #c61a2c;
+  --metro-success: #0e7a3e;
+  --metro-warn: #a65c00;
+  --metro-canvas-desk: #dde2ea;
+  --metro-pdf-filter: none;
+}
+
+[data-theme="true-black-oled"] {
+  --metro-bg: #000000;
+  --metro-surface: #0a0b0e;
+  --metro-surface-alt: #14171d;
+  --metro-border: #2a2f3a;
+  --metro-ink: #f8fafc;
+  --metro-muted: #9aa4b5;
+  --metro-accent: #38bdf8;
+  --metro-accent-ink: #000000;
+  --metro-accent-soft: rgba(56, 189, 248, 0.16);
+  --metro-danger: #f87171;
+  --metro-success: #4ade80;
+  --metro-warn: #fbbf24;
+  --metro-canvas-desk: #07080a;
+  --metro-pdf-filter: invert(0.92) hue-rotate(180deg) contrast(1.06);
+}
+
+[data-theme="warm-paper"] {
+  --metro-bg: #f6f1e5;
+  --metro-surface: #ede5d4;
+  --metro-surface-alt: #e3d9c3;
+  --metro-border: #bfb49d;
+  --metro-ink: #1b1713;
+  --metro-muted: #594f43;
+  --metro-accent: #9a3412;
+  --metro-accent-ink: #fffaf5;
+  --metro-accent-soft: rgba(154, 52, 18, 0.12);
+  --metro-danger: #b91c1c;
+  --metro-success: #166534;
+  --metro-warn: #92400e;
+  --metro-canvas-desk: #ded4be;
+  --metro-pdf-filter: sepia(0.14) contrast(1.02);
+}
+
+html,
+body,
+#root {
+  height: 100dvh;
+  width: 100vw;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  overscroll-behavior: none;
+  background-color: var(--metro-bg);
+  color: var(--metro-ink);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+}
+
+[data-theme="true-black-oled"] body {
+  letter-spacing: 0.01em;
+}
+
+/* Metro / LiquidText Sharp: zero decorative transitions/animations */
+*,
+*::before,
+*::after {
+  transition: none !important;
+  animation-duration: 0s;
+}
+
+/* Functional bounding-box citation flash (2px accent highlight box) */
+@keyframes citationBoxFlash {
+  0% {
+    opacity: 1;
+    background-color: rgba(0, 71, 204, 0.28);
+  }
+  25% {
+    opacity: 0.35;
+    background-color: rgba(0, 71, 204, 0.12);
+  }
+  50% {
+    opacity: 1;
+    background-color: rgba(0, 71, 204, 0.28);
+  }
+  75% {
+    opacity: 0.5;
+    background-color: rgba(0, 71, 204, 0.14);
+  }
+  100% {
+    opacity: 0;
+    background-color: transparent;
+  }
+}
+
+.citation-bbox-flash {
+  border: 2px solid var(--metro-accent);
+  animation-name: citationBoxFlash !important;
+  animation-duration: 2.2s !important;
+  animation-timing-function: steps(2, end) !important;
+  animation-fill-mode: forwards !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .citation-bbox-flash {
+    animation-name: none !important;
+    background-color: var(--metro-accent-soft);
+  }
+}
+
+/* Crisp thin scrollbars matching Metro sharp geometry */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: var(--metro-surface);
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--metro-border);
+  border-radius: 0px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--metro-muted);
+}
+
+/* PDF.js selectable transparent text layer */
+.pdf-text-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  line-height: 1;
+  text-align: initial;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.pdf-text-layer span {
+  position: absolute;
+  color: transparent;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+}
+
+.pdf-text-layer ::selection {
+  background: rgba(0, 71, 204, 0.28);
+  color: transparent;
+}
+
+[data-theme="true-black-oled"] .pdf-text-layer ::selection {
+  background: rgba(56, 189, 248, 0.35);
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}

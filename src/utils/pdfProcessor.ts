@@ -49,7 +49,7 @@ class BlobRangeTransport extends pdfjsLib.PDFDataRangeTransport {
       })
       .catch(() => {
         if (!this.aborted) {
-          this.onDataRange(clampedBegin, null);
+          this.onDataRange(clampedBegin, new Uint8Array(0));
         }
       });
   }
@@ -57,6 +57,18 @@ class BlobRangeTransport extends pdfjsLib.PDFDataRangeTransport {
   override abort(): void {
     this.aborted = true;
   }
+}
+
+function getPdfJsAssetOptions() {
+  if (typeof window === 'undefined') return {};
+  const baseHref = new URL(import.meta.env.BASE_URL || '/', window.location.href).href;
+  return {
+    cMapUrl: new URL('pdfjs/cmaps/', baseHref).href,
+    cMapPacked: true,
+    standardFontDataUrl: new URL('pdfjs/standard_fonts/', baseHref).href,
+    wasmUrl: new URL('pdfjs/wasm/', baseHref).href,
+    iccUrl: new URL('pdfjs/iccs/', baseHref).href,
+  };
 }
 
 /**
@@ -69,11 +81,15 @@ export async function openPdfLoadingTask(
 ): Promise<ReturnType<typeof pdfjsLib.getDocument>> {
   const blob =
     source instanceof Blob ? source : new Blob([source], { type: 'application/pdf' });
+  const assetOptions = getPdfJsAssetOptions();
 
   const DIRECT_LOAD_LIMIT = 4 * 1024 * 1024; // 4 MB
   if (blob.size <= DIRECT_LOAD_LIMIT) {
     const buf = await blob.arrayBuffer();
-    return pdfjsLib.getDocument({ data: new Uint8Array(buf) });
+    return pdfjsLib.getDocument({
+      data: new Uint8Array(buf),
+      ...assetOptions,
+    });
   }
 
   const chunkSize = 65536;
@@ -84,6 +100,7 @@ export async function openPdfLoadingTask(
     rangeChunkSize: chunkSize,
     disableAutoFetch: true,
     disableStream: true,
+    ...assetOptions,
   });
 }
 

@@ -286,7 +286,7 @@ function hitTestStroke(stroke: InkStrokeRecord, x: number, y: number, radius = 0
  * across 1,000+ page PDFs prioritizes the newest visible pages and cancels
  * scrolled-past pages before they allocate GPU canvas backing stores.
  */
-const MAX_CONCURRENT_PAGE_RENDERS = 2;
+const MAX_CONCURRENT_PAGE_RENDERS = 3;
 let activePageRenderCount = 0;
 const pendingRenderWaiters: Array<{ grant: () => void; cancel: () => void }> = [];
 
@@ -502,13 +502,17 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
         lastRenderedRef.current &&
         lastRenderedRef.current.proxy === pdfProxy &&
         lastRenderedRef.current.page === pageNumber &&
-        Math.abs(lastRenderedRef.current.width - targetWidth) < 2
+        Math.abs(lastRenderedRef.current.width - targetWidth) < 2 &&
+        canvasRef.current &&
+        canvasRef.current.width > 0 &&
+        canvasRef.current.height > 0
       ) {
         return;
       }
 
       let cancelled = false;
       let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
+      let scratchCanvas: HTMLCanvasElement | null = null;
       const slot = acquireRenderSlot();
 
       (async () => {
@@ -530,21 +534,34 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
           const viewport = page.getViewport({ scale });
           const renderViewport = page.getViewport({ scale: scale * dpr });
 
-          const canvas = canvasRef.current;
-          if (!canvas) return;
-          const ctx = canvas.getContext('2d');
-          if (!ctx) return;
-
-          canvas.width = Math.floor(renderViewport.width);
-          canvas.height = Math.floor(renderViewport.height);
+          // Render onto a fresh detached canvas so PDF.js v6's #canvasInUse check can NEVER
+          // collide during rapid resize/zoom/sidebar toggles, and the visible page never flashes white.
+          scratchCanvas = document.createElement('canvas');
+          scratchCanvas.width = Math.max(1, Math.floor(renderViewport.width));
+          scratchCanvas.height = Math.max(1, Math.floor(renderViewport.height));
 
           renderTask = page.render({
-            canvasContext: ctx,
+            canvas: scratchCanvas,
             viewport: renderViewport,
-            canvas,
           });
           await renderTask.promise;
           if (cancelled) return;
+
+          const visibleCanvas = canvasRef.current;
+          if (!visibleCanvas) return;
+          visibleCanvas.width = scratchCanvas.width;
+          visibleCanvas.height = scratchCanvas.height;
+          const visibleCtx = visibleCanvas.getContext('2d', { alpha: false });
+          if (visibleCtx) {
+            visibleCtx.fillStyle = '#ffffff';
+            visibleCtx.fillRect(0, 0, visibleCanvas.width, visibleCanvas.height);
+            visibleCtx.drawImage(scratchCanvas, 0, 0);
+          }
+
+          // Free scratch canvas GPU backing store immediately after atomic blit
+          scratchCanvas.width = 0;
+          scratchCanvas.height = 0;
+          scratchCanvas = null;
 
           lastRenderedRef.current = { proxy: pdfProxy, page: pageNumber, width: targetWidth };
 
@@ -601,11 +618,23 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
             medianTextHeightRef.current = sortedH[Math.floor(sortedH.length / 2)] || 0.016;
           }
           textLayer.appendChild(frag);
-        } catch {
-          // Ignore cancellation on rapid scroll/zoom
+        } catch (err) {
+          const isCancel =
+            cancelled ||
+            (err instanceof Error &&
+              (err.name === 'RenderingCancelledException' ||
+                /cancel/i.test(err.message)));
+          if (!isCancel) {
+            console.error(`PDF page ${pageNumber} render failed:`, err);
+          }
         } finally {
+          if (scratchCanvas) {
+            scratchCanvas.width = 0;
+            scratchCanvas.height = 0;
+            scratchCanvas = null;
+          }
           slot.release();
-          if (page) {
+          if (page && !cancelled) {
             try {
               page.cleanup();
             } catch {

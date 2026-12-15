@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react';
+import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   ScanText,
@@ -439,6 +439,8 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
     const lastRenderedRef = useRef<{ proxy: PDFDocumentProxy; page: number; width: number } | null>(
       null
     );
+    const [renderStatus, setRenderStatus] = useState<'loading' | 'ready' | 'error'>('loading');
+    const [renderRetryNonce, setRenderRetryNonce] = useState(0);
 
     // Aspect-true SVG coordinate frame (always scales in lockstep with PDF page zoom)
     const svgWidth = 1000;
@@ -515,6 +517,10 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       let scratchCanvas: HTMLCanvasElement | null = null;
       const slot = acquireRenderSlot();
 
+      if (!lastRenderedRef.current) {
+        setRenderStatus('loading');
+      }
+
       (async () => {
         let page: Awaited<ReturnType<PDFDocumentProxy['getPage']>> | null = null;
         try {
@@ -534,17 +540,35 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
           const viewport = page.getViewport({ scale });
           const renderViewport = page.getViewport({ scale: scale * dpr });
 
-          // Render onto a fresh detached canvas so PDF.js v6's #canvasInUse check can NEVER
+          // Render onto a fresh detached canvas so PDF.js's #canvasInUse check can NEVER
           // collide during rapid resize/zoom/sidebar toggles, and the visible page never flashes white.
           scratchCanvas = document.createElement('canvas');
           scratchCanvas.width = Math.max(1, Math.floor(renderViewport.width));
           scratchCanvas.height = Math.max(1, Math.floor(renderViewport.height));
 
-          renderTask = page.render({
-            canvas: scratchCanvas,
-            viewport: renderViewport,
-          });
-          await renderTask.promise;
+          try {
+            renderTask = page.render({
+              canvas: scratchCanvas,
+              viewport: renderViewport,
+            });
+            await renderTask.promise;
+          } catch (firstErr) {
+            const isCancelFirst =
+              cancelled ||
+              (firstErr instanceof Error &&
+                (firstErr.name === 'RenderingCancelledException' ||
+                  /cancel/i.test(firstErr.message)));
+            if (isCancelFirst) throw firstErr;
+            // Fallback to explicit 2D context rendering if direct canvas mode fails on WebKit/Safari
+            const fallbackCtx = scratchCanvas.getContext('2d');
+            if (!fallbackCtx) throw firstErr;
+            renderTask = page.render({
+              canvas: null,
+              canvasContext: fallbackCtx,
+              viewport: renderViewport,
+            });
+            await renderTask.promise;
+          }
           if (cancelled) return;
 
           const visibleCanvas = canvasRef.current;
@@ -564,6 +588,7 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
           scratchCanvas = null;
 
           lastRenderedRef.current = { proxy: pdfProxy, page: pageNumber, width: targetWidth };
+          setRenderStatus('ready');
 
           const textLayer = textLayerRef.current;
           if (!textLayer) return;
@@ -626,6 +651,9 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
                 /cancel/i.test(err.message)));
           if (!isCancel) {
             console.error(`PDF page ${pageNumber} render failed:`, err);
+            if (!lastRenderedRef.current) {
+              setRenderStatus('error');
+            }
           }
         } finally {
           if (scratchCanvas) {
@@ -655,7 +683,7 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
           }
         }
       };
-    }, [pdfProxy, pageNumber, targetWidth, isMounted]);
+    }, [pdfProxy, pageNumber, targetWidth, isMounted, renderRetryNonce]);
 
     // Match the PDF text run beneath (x, y) so the highlighter adapts automatically to text size
     const findTextRunAt = (x: number, y: number): TextRunMetric | null => {
@@ -923,6 +951,29 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
               style={{ filter: 'var(--metro-pdf-filter)' }}
               className="block w-full h-full"
             />
+
+            {renderStatus === 'loading' && (
+              <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                <Loader2 className="w-5 h-5 animate-spin text-metro-muted/70" />
+              </div>
+            )}
+
+            {renderStatus === 'error' && (
+              <div className="absolute inset-0 flex flex-col items-center justify-center gap-2 bg-metro-surface/90 text-metro-ink">
+                <span className="text-xs text-metro-muted">Could not render page {pageBadgeLabel}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    lastRenderedRef.current = null;
+                    setRenderStatus('loading');
+                    setRenderRetryNonce((n) => n + 1);
+                  }}
+                  className="h-7 px-3 border border-metro-border bg-metro-bg hover:bg-metro-surface-alt text-xs font-medium rounded-[2px] cursor-pointer"
+                >
+                  Retry Page
+                </button>
+              </div>
+            )}
 
             {/* Saved Highlight & Tagged Selection Overlays */}
             <div className="absolute inset-0 pointer-events-none">
@@ -1618,19 +1669,12 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   }, [doc?.id]);
 
   // Measure center pane container width via ResizeObserver (with 4px deadband to prevent scrollbar oscillation jitter)
-  const scrollRatioRef = useRef<number | null>(null);
   useEffect(() => {
     const el = scrollContainerRef.current;
     if (!el) return;
     const update = () => {
       const nextWidth = Math.max(280, Math.floor(el.clientWidth - 28));
-      setContainerWidth((prev) => {
-        if (Math.abs(nextWidth - prev) < 4) return prev;
-        if (el.scrollHeight > el.clientHeight && el.scrollTop > 0) {
-          scrollRatioRef.current = el.scrollTop / el.scrollHeight;
-        }
-        return nextWidth;
-      });
+      setContainerWidth((prev) => (Math.abs(nextWidth - prev) < 4 ? prev : nextWidth));
     };
     update();
     const ro = new ResizeObserver(update);
@@ -1641,10 +1685,12 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   const activeCropTop = pageCrop.enabled ? Math.max(0, Math.min(0.3, pageCrop.top)) : 0;
   const activeCropBottom = pageCrop.enabled ? Math.max(0, Math.min(0.3, pageCrop.bottom)) : 0;
   const seamlessActive = pageCrop.enabled && pageCrop.seamless && readerMode === 'continuous';
+  const docPages = doc?.pages;
 
-  // Precompute exact integer page layout metrics (0px cumulative drift across multi-page PDFs)
+  // Precompute exact integer page layout metrics (depend on doc?.pages, not doc, so background
+  // concept/count updates never churn layout or scroll position)
   const pageMetrics = useMemo(() => {
-    if (!doc) return [];
+    if (!docPages || docPages.length === 0) return [];
     const targetWidth = Math.floor(
       fitToWidth
         ? Math.max(280, containerWidth)
@@ -1652,7 +1698,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     );
     const gap = seamlessActive ? 0 : 16;
     let offsetY = 12;
-    return doc.pages.map((p) => {
+    return docPages.map((p) => {
       const aspect = p.height / (p.width || 612);
       const fullHeight = Math.floor(targetWidth * aspect);
       const cropTopPx = Math.floor(fullHeight * activeCropTop);
@@ -1671,27 +1717,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       offsetY += visibleHeight + gap;
       return metric;
     });
-  }, [doc, containerWidth, zoom, fitToWidth, activeCropTop, activeCropBottom, seamlessActive]);
-
-  // Restore exact reading scroll position after pane resize so resizing sidebars never jumps pages
-  useEffect(() => {
-    if (scrollRatioRef.current === null) return;
-    const el = scrollContainerRef.current;
-    if (!el || pageMetrics.length === 0) return;
-    const ratio = scrollRatioRef.current;
-    scrollRatioRef.current = null;
-    programmaticScrollRef.current = true;
-    requestAnimationFrame(() => {
-      if (scrollContainerRef.current) {
-        scrollContainerRef.current.scrollTop = Math.round(
-          ratio * scrollContainerRef.current.scrollHeight
-        );
-      }
-      window.setTimeout(() => {
-        programmaticScrollRef.current = false;
-      }, 120);
-    });
-  }, [pageMetrics]);
+  }, [docPages, containerWidth, zoom, fitToWidth, activeCropTop, activeCropBottom, seamlessActive]);
 
   // Keep horizontal scroll strictly locked to 0 whenever the PDF fits inside the viewport width
   const needsHorizontalScroll =
@@ -1705,15 +1731,124 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     }
   }, [needsHorizontalScroll, containerWidth, zoom, fitToWidth]);
 
-  // Ref-backed currentPage + rAF-throttled scroll tracker with hysteresis (zero feedback jitter)
+  // Ref-backed currentPage + exact page/fraction reading anchor so orientation changes,
+  // Continuous <-> Single mode switches, Fit-to-Width toggles, zoom changes, and sidebar
+  // resizes NEVER jump randomly to a different page.
   const currentPageRef = useRef(currentPage);
   currentPageRef.current = currentPage;
+  const readingAnchorRef = useRef<{ docId: string; page: number; offsetFraction: number }>({
+    docId: doc?.id ?? '',
+    page: currentPage,
+    offsetFraction: 0,
+  });
+  const prevLayoutKeyRef = useRef<string>('');
   const scrollRafRef = useRef<number | null>(null);
   const jumpTimerRef = useRef<number | null>(null);
 
+  // Keep anchor synced when switching documents or stepping pages in single-page mode
+  useEffect(() => {
+    if (!doc) return;
+    if (readingAnchorRef.current.docId !== doc.id) {
+      readingAnchorRef.current = { docId: doc.id, page: currentPage, offsetFraction: 0 };
+      prevLayoutKeyRef.current = '';
+    } else if (readerMode === 'single') {
+      readingAnchorRef.current = { docId: doc.id, page: currentPage, offsetFraction: 0 };
+    }
+  }, [doc?.id, currentPage, readerMode]);
+
+  const lockProgrammaticScroll = useCallback((ms = 360) => {
+    programmaticScrollRef.current = true;
+    if (jumpTimerRef.current !== null) window.clearTimeout(jumpTimerRef.current);
+    jumpTimerRef.current = window.setTimeout(() => {
+      programmaticScrollRef.current = false;
+      jumpTimerRef.current = null;
+    }, ms);
+  }, []);
+
+  // Synchronously restore exact anchored page & within-page offset BEFORE browser paint
+  // whenever layout geometry changes (Vertical <-> Horizontal rotation, Fit-to-Width, Zoom,
+  // Continuous <-> Single view switch, Crop, or Sidebar resize).
+  useLayoutEffect(() => {
+    if (!doc || !pdfProxy || pageMetrics.length === 0) return;
+    const el = scrollContainerRef.current;
+    if (!el) return;
+
+    const layoutKey = `${doc.id}|${readerMode}|${fitToWidth ? 1 : 0}|${zoom.toFixed(3)}|${containerWidth}|${activeCropTop.toFixed(3)}|${activeCropBottom.toFixed(3)}|${seamlessActive ? 1 : 0}|${pageMetrics.length}`;
+    if (prevLayoutKeyRef.current === layoutKey) return;
+
+    const isInitialDocLayout = !prevLayoutKeyRef.current.startsWith(`${doc.id}|`);
+    prevLayoutKeyRef.current = layoutKey;
+
+    const anchorPage = Math.max(
+      1,
+      Math.min(
+        pageMetrics.length,
+        isInitialDocLayout ? currentPageRef.current : readingAnchorRef.current.page || currentPageRef.current
+      )
+    );
+    const anchorFraction = isInitialDocLayout
+      ? 0
+      : Math.max(0, Math.min(0.95, readingAnchorRef.current.offsetFraction));
+
+    if (readerMode === 'single') {
+      lockProgrammaticScroll(240);
+      el.scrollTop = 0;
+      if (!needsHorizontalScroll) el.scrollLeft = 0;
+      setVisibleRange((prev) =>
+        prev.start === anchorPage && prev.end === anchorPage
+          ? prev
+          : { start: anchorPage, end: anchorPage }
+      );
+      return;
+    }
+
+    const metric =
+      pageMetrics[anchorPage - 1]?.page === anchorPage
+        ? pageMetrics[anchorPage - 1]
+        : pageMetrics.find((m) => m.page === anchorPage);
+    if (!metric) return;
+
+    const targetY = Math.max(
+      0,
+      Math.round(metric.top + anchorFraction * metric.visibleHeight - (anchorFraction === 0 ? 10 : 0))
+    );
+    const buffer = pageMetrics.length > 80 ? 1 : 2;
+    const nextStart = Math.max(1, anchorPage - buffer);
+    const nextEnd = Math.min(pageMetrics.length, anchorPage + buffer);
+
+    lockProgrammaticScroll(420);
+    el.scrollTop = targetY;
+    if (!needsHorizontalScroll) {
+      el.scrollLeft = 0;
+    }
+    currentPageRef.current = anchorPage;
+    setVisibleRange((prev) =>
+      prev.start === nextStart && prev.end === nextEnd ? prev : { start: nextStart, end: nextEnd }
+    );
+    const rafId = requestAnimationFrame(() => {
+      if (scrollContainerRef.current && Math.abs(scrollContainerRef.current.scrollTop - targetY) > 6) {
+        scrollContainerRef.current.scrollTop = targetY;
+      }
+    });
+    return () => cancelAnimationFrame(rafId);
+  }, [
+    doc?.id,
+    pdfProxy,
+    pageMetrics,
+    readerMode,
+    fitToWidth,
+    zoom,
+    containerWidth,
+    activeCropTop,
+    activeCropBottom,
+    seamlessActive,
+    needsHorizontalScroll,
+    lockProgrammaticScroll,
+  ]);
+
   const runVisiblePageCalculation = useCallback(() => {
     const el = scrollContainerRef.current;
-    if (!el || pageMetrics.length === 0) return;
+    if (!el || !pdfProxy || pageMetrics.length === 0) return;
 
     if (!needsHorizontalScroll && el.scrollLeft !== 0) {
       el.scrollLeft = 0;
@@ -1752,6 +1887,20 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       }
     }
 
+    const buffer = totalPages > 80 ? 1 : 2;
+    const bufferedStart = Math.max(1, firstVis - buffer);
+    const bufferedEnd = Math.min(totalPages, lastVis + buffer);
+
+    setVisibleRange((prev) =>
+      prev.start === bufferedStart && prev.end === bufferedEnd
+        ? prev
+        : { start: bufferedStart, end: bufferedEnd }
+    );
+
+    // During programmatic scroll / layout restore, never let trailing scroll events overwrite
+    // the anchored page or currentPage.
+    if (programmaticScrollRef.current) return;
+
     let activePage = currentPageRef.current;
     // Hysteresis: only switch activePage when viewAnchor cleanly enters another page by >= 20px
     const currentMetric =
@@ -1778,21 +1927,27 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       activePage = pageMetrics[aLo]?.page ?? firstVis;
     }
 
-    const buffer = totalPages > 80 ? 1 : 2;
-    const bufferedStart = Math.max(1, firstVis - buffer);
-    const bufferedEnd = Math.min(totalPages, lastVis + buffer);
+    const activeMetric =
+      pageMetrics[activePage - 1]?.page === activePage
+        ? pageMetrics[activePage - 1]
+        : pageMetrics.find((m) => m.page === activePage);
+    if (activeMetric && doc) {
+      const frac = Math.max(
+        0,
+        Math.min(0.95, (scrollTop - activeMetric.top) / Math.max(1, activeMetric.visibleHeight))
+      );
+      readingAnchorRef.current = {
+        docId: doc.id,
+        page: activePage,
+        offsetFraction: frac,
+      };
+    }
 
-    setVisibleRange((prev) =>
-      prev.start === bufferedStart && prev.end === bufferedEnd
-        ? prev
-        : { start: bufferedStart, end: bufferedEnd }
-    );
-
-    if (!programmaticScrollRef.current && activePage !== currentPageRef.current) {
+    if (activePage !== currentPageRef.current) {
       currentPageRef.current = activePage;
       onPageChange(activePage);
     }
-  }, [pageMetrics, readerMode, onPageChange, seamlessActive, needsHorizontalScroll]);
+  }, [doc, pdfProxy, pageMetrics, readerMode, onPageChange, seamlessActive, needsHorizontalScroll]);
 
   const handleContainerScroll = useCallback(() => {
     if (scrollRafRef.current !== null) return;
@@ -1800,10 +1955,6 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       scrollRafRef.current = null;
       runVisiblePageCalculation();
     });
-  }, [runVisiblePageCalculation]);
-
-  useEffect(() => {
-    runVisiblePageCalculation();
   }, [runVisiblePageCalculation]);
 
   useEffect(() => {
@@ -1815,6 +1966,15 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
 
   const scrollToPage = useCallback(
     (targetPage: number, bboxY?: number) => {
+      if (doc) {
+        readingAnchorRef.current = {
+          docId: doc.id,
+          page: targetPage,
+          offsetFraction: bboxY !== undefined ? Math.max(0, Math.min(0.95, bboxY - activeCropTop)) : 0,
+        };
+      }
+      currentPageRef.current = targetPage;
+
       if (readerMode === 'single') {
         setVisibleRange({ start: targetPage, end: targetPage });
         return;
@@ -1836,8 +1996,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       );
 
       const buffer = pageMetrics.length > 80 ? 1 : 2;
-      programmaticScrollRef.current = true;
-      currentPageRef.current = targetPage;
+      lockProgrammaticScroll(380);
       setVisibleRange({
         start: Math.max(1, targetPage - buffer),
         end: Math.min(pageMetrics.length, targetPage + buffer),
@@ -1847,13 +2006,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       if (!needsHorizontalScroll) {
         el.scrollLeft = 0;
       }
-
-      if (jumpTimerRef.current !== null) window.clearTimeout(jumpTimerRef.current);
-      jumpTimerRef.current = window.setTimeout(() => {
-        programmaticScrollRef.current = false;
-      }, 280);
     },
-    [pageMetrics, readerMode, activeCropTop, needsHorizontalScroll]
+    [doc, pageMetrics, readerMode, activeCropTop, needsHorizontalScroll, lockProgrammaticScroll]
   );
 
   useEffect(() => {

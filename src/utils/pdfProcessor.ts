@@ -1,6 +1,6 @@
-import * as pdfjsLib from 'pdfjs-dist';
+import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
+import pdfWorkerUrl from 'pdfjs-dist/legacy/build/pdf.worker.min.mjs?url';
 import {
   computeFileFingerprint,
   getIndexedPageNumbers,
@@ -45,11 +45,19 @@ class BlobRangeTransport extends pdfjsLib.PDFDataRangeTransport {
       .arrayBuffer()
       .then((buf) => {
         if (this.aborted) return;
-        this.onDataRange(clampedBegin, new Uint8Array(buf));
+        try {
+          this.onDataRange(clampedBegin, new Uint8Array(buf));
+        } catch {
+          // Ignore if PDF.js cancelled this range reader while slice() was in flight
+        }
       })
       .catch(() => {
         if (!this.aborted) {
-          this.onDataRange(clampedBegin, new Uint8Array(0));
+          try {
+            this.onDataRange(clampedBegin, new Uint8Array(0));
+          } catch {
+            // ignore
+          }
         }
       });
   }

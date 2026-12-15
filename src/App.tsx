@@ -373,38 +373,41 @@ export default function App() {
     const controller = new AbortController();
     const docSnapshot = activeDoc;
 
-    (async () => {
-      try {
-        const blob = await getPdfBlob(docSnapshot.id);
-        if (!blob || controller.signal.aborted) return;
-        await indexDocumentFullBackground({
-          doc: docSnapshot,
-          blob,
-          signal: controller.signal,
-          onProgress: (update) => {
-            if (controller.signal.aborted) return;
-            setDocuments((prev) =>
-              prev.map((d) => {
-                if (d.id !== docSnapshot.id) return d;
-                return {
-                  ...d,
-                  indexedPageCount: update.indexedPageCount,
-                  indexingComplete: update.indexingComplete,
-                  concepts: update.concepts ?? d.concepts,
-                  pages: update.updatedPages ?? d.pages,
-                };
-              })
-            );
-          },
-        });
-      } catch (err) {
-        if (!controller.signal.aborted) {
-          console.error('Background whole-document indexing error:', err);
+    const startTimer = window.setTimeout(() => {
+      (async () => {
+        try {
+          const blob = await getPdfBlob(docSnapshot.id);
+          if (!blob || controller.signal.aborted) return;
+          await indexDocumentFullBackground({
+            doc: docSnapshot,
+            blob,
+            signal: controller.signal,
+            onProgress: (update) => {
+              if (controller.signal.aborted) return;
+              setDocuments((prev) =>
+                prev.map((d) => {
+                  if (d.id !== docSnapshot.id) return d;
+                  return {
+                    ...d,
+                    indexedPageCount: update.indexedPageCount,
+                    indexingComplete: update.indexingComplete,
+                    concepts: update.concepts ?? d.concepts,
+                    pages: update.updatedPages ?? d.pages,
+                  };
+                })
+              );
+            },
+          });
+        } catch (err) {
+          if (!controller.signal.aborted) {
+            console.error('Background whole-document indexing error:', err);
+          }
         }
-      }
-    })();
+      })();
+    }, 2000);
 
     return () => {
+      window.clearTimeout(startTimer);
       controller.abort();
     };
   }, [activeDoc?.id, activeDocNeedsIndexing]);

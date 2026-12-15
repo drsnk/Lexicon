@@ -13,15 +13,13 @@ import {
   MoveHorizontal,
   Crop,
   ScanText,
-  BoxSelect,
-  Image as ImageIcon,
+  Scissors,
   PenTool,
   Hand,
   Info,
   Sparkles,
   Layers,
-  HelpCircle,
-  Table2,
+  FlipHorizontal2,
 } from 'lucide-react';
 
 interface ToolsInfoModalProps {
@@ -72,17 +70,10 @@ export const ToolsInfoModal: React.FC<ToolsInfoModalProps> = ({
         'Trim running headers and page footers while removing vertical gaps so pages flow continuously.',
     },
     {
-      icon: <BoxSelect className="w-4 h-4 text-metro-accent" />,
-      name: aiEnabled ? 'Select Region & Integrated AI' : 'Select & Tag Region',
-      description: aiEnabled
-        ? 'Select text or drag a box over any passage or table to use AI right in place (Explain, Summarize, Ask AI, AI Card, AI Quiz) or tag it for Recall.'
-        : 'Select text or drag a box over any passage or table to save and tag it for Recall.',
-    },
-    {
-      icon: <ImageIcon className="w-4 h-4 text-metro-accent" />,
-      name: 'Image Occlusion Capture & Manual Masking',
+      icon: <Scissors className="w-4 h-4 text-metro-accent" />,
+      name: 'Snip for Flashcards (Image & Occlusion)',
       description:
-        'Drag over any diagram, figure, or table to capture the image, then manually draw and remove occlusion masks over the exact labels you want to recall.',
+        'Single capture tool for figures, tables, and diagrams. Drag over any region to create an Image Card (image on Front or Back), draw Occlusion masks directly over labels, or attach the crop to your active draft.',
     },
     {
       icon: <ScanText className="w-4 h-4" />,
@@ -118,9 +109,9 @@ export const ToolsInfoModal: React.FC<ToolsInfoModalProps> = ({
     },
     {
       icon: <PanelLeft className="w-4 h-4" />,
-      name: 'Left Recall Panel',
+      name: 'Flashcards Panel (Review & Create)',
       description:
-        'Dedicated active-recall sidebar for SM-2 Flashcards, Table Cards, Image Occlusion, and Practice Quiz with circular page-jump dots.',
+        'Dedicated SM-2 Flashcards sidebar with Review (filter by Q&A, Cloze, Image, Occlusion + Anki .apkg export) and Create (Front/Back, Tap-to-Cloze, Image, and inline Occlusion masking).',
     },
     {
       icon: <ScrollText className="w-4 h-4" />,
@@ -156,35 +147,25 @@ export const ToolsInfoModal: React.FC<ToolsInfoModalProps> = ({
   ];
 
   const selectionTools: ToolGuideItem[] = [
-    ...(aiEnabled
-      ? [
-          {
-            icon: <HelpCircle className="w-4 h-4 text-metro-accent" />,
-            name: 'Highlight & Tag for Quiz',
-            description:
-              'Highlight selected text and tag it for MCQ generation. AI quizzes strictly use your highlights and selections only.',
-          },
-        ]
-      : []),
     {
-      icon: <Layers className="w-4 h-4 text-metro-accent" />,
-      name: 'Highlight & Create Flashcard',
+      icon: <FlipHorizontal2 className="w-4 h-4 text-metro-accent" />,
+      name: 'Front & Back Flow Capture',
       description:
-        'Highlight selected text with the Cards tag and immediately create a Cloze SM-2 flashcard.',
+        'Select a question or term and tap Front, keep reading, then select the answer and tap Back—the Front/Back flashcard auto-saves silently without interrupting your reading.',
     },
     {
-      icon: <Table2 className="w-4 h-4" />,
-      name: 'Highlight & Tag as Table',
+      icon: <Layers className="w-4 h-4 text-metro-accent" />,
+      name: '1-Tap Smart Cloze',
       description:
-        'Tag structured data or comparison rows as Table so you can organize and build Table recall cards.',
+        'Select any key phrase and tap Cloze to automatically hide it inside its surrounding sentence and save an SM-2 Cloze card immediately.',
     },
     ...(aiEnabled
       ? [
           {
             icon: <Sparkles className="w-4 h-4 text-metro-accent" />,
-            name: 'Integrated Selection AI',
+            name: 'Optional Selection AI',
             description:
-              'Tap AI directly inside any text or region selection to Explain, Summarize, Ask a custom question, or generate a Card or Quiz.',
+              'When AI is enabled in Settings, tap AI on any selection to Explain, Summarize, Ask a custom question, or generate an AI Card.',
           },
         ]
       : []),

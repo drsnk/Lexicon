@@ -1,5 +1,5 @@
 import React, { useMemo, useRef, useState } from 'react';
-import { X, Plus, FileText, Trash2, Search } from 'lucide-react';
+import { X, Plus, FileText, Trash2, Search, Loader2 } from 'lucide-react';
 import type { LexiconDocument } from '../db/schema';
 
 interface LibraryDrawerProps {
@@ -7,10 +7,19 @@ interface LibraryDrawerProps {
   documents: LexiconDocument[];
   activeDocId: string | null;
   importing: boolean;
+  importStatus?: string | null;
+  importError?: string | null;
   onClose: () => void;
   onImportFiles: (files: FileList) => Promise<void>;
   onOpenDocument: (docId: string) => void;
   onDeleteDocument: (docId: string) => void;
+}
+
+function formatFileSize(bytes: number): string {
+  if (bytes >= 1024 * 1024) {
+    return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  }
+  return `${Math.max(1, Math.round(bytes / 1024))} KB`;
 }
 
 export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
@@ -18,6 +27,8 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
   documents,
   activeDocId,
   importing,
+  importStatus,
+  importError,
   onClose,
   onImportFiles,
   onOpenDocument,
@@ -83,7 +94,11 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
               onClick={() => fileInputRef.current?.click()}
               className="h-8 px-3 bg-metro-accent text-metro-accent-ink text-xs font-semibold flex items-center gap-1.5 rounded-[2px] whitespace-nowrap cursor-pointer disabled:opacity-50"
             >
-              <Plus className="w-3.5 h-3.5" />
+              {importing ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Plus className="w-3.5 h-3.5" />
+              )}
               <span>{importing ? 'Importing...' : 'Import PDF'}</span>
             </button>
             <input
@@ -109,6 +124,20 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
             </button>
           </div>
         </div>
+
+        {/* Live Large-File Import Progress / Error Banner */}
+        {importing && importStatus && (
+          <div className="px-4 py-2 border-b border-metro-border bg-metro-accent-soft text-[11px] font-mono text-metro-accent flex items-center gap-2 shrink-0">
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            <span className="truncate">{importStatus}</span>
+          </div>
+        )}
+
+        {importError && (
+          <div className="px-4 py-2 border-b border-metro-danger bg-metro-surface text-[11px] text-metro-danger shrink-0">
+            {importError}
+          </div>
+        )}
 
         {/* Search Bar */}
         <div className="px-4 py-2.5 border-b border-metro-border bg-metro-bg shrink-0">
@@ -176,10 +205,18 @@ export const LibraryDrawer: React.FC<LibraryDrawerProps> = ({
                         {doc.title}
                       </span>
                     </div>
-                    <div className="mt-1 pl-6 text-[11px] text-metro-muted font-mono tabular-nums flex items-center gap-2">
+                    <div className="mt-1 pl-6 text-[11px] text-metro-muted font-mono tabular-nums flex items-center gap-2 flex-wrap">
                       <span>{doc.studyPageCount || doc.pageCount} pages</span>
                       <span aria-hidden="true">·</span>
-                      <span>{(doc.sizeBytes / 1024).toFixed(0)} KB</span>
+                      <span>{formatFileSize(doc.sizeBytes)}</span>
+                      {doc.indexingComplete === false && doc.pageCount > 60 && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-metro-accent">
+                            Indexing {doc.indexedPageCount ?? 0}/{doc.pageCount}
+                          </span>
+                        </>
+                      )}
                     </div>
                   </button>
 

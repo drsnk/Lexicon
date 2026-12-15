@@ -73,8 +73,8 @@ export const TopUtilityBar: React.FC<TopUtilityBarProps> = ({
           type="button"
           data-ui-id="toggle-left-pane"
           onClick={onToggleLeftPane}
-          title={leftPaneOpen ? 'Hide Recall Panel' : 'Show Recall Panel'}
-          aria-label={leftPaneOpen ? 'Hide Recall Panel' : 'Show Recall Panel'}
+          title={leftPaneOpen ? 'Hide Flashcards Panel' : 'Show Flashcards Panel'}
+          aria-label={leftPaneOpen ? 'Hide Flashcards Panel' : 'Show Flashcards Panel'}
           aria-pressed={leftPaneOpen}
           className={`h-8 w-8 flex items-center justify-center border border-metro-border rounded-[2px] shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-metro-accent ${
             leftPaneOpen

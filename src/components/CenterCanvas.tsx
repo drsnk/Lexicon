@@ -2,9 +2,7 @@ import React, { useEffect, useRef, useState, useCallback, useMemo } from 'react'
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   ScanText,
-  BoxSelect,
   Sparkles,
-  Layers,
   X,
   Copy,
   Check,
@@ -21,21 +19,23 @@ import {
   Eraser,
   Undo2,
   Trash2,
-  HelpCircle,
-  Table2,
   Image as ImageIcon,
-  FileText,
   Plus,
   Eye,
   EyeOff,
   Tag,
   Send,
+  Scissors,
+  FlipHorizontal2,
 } from 'lucide-react';
-import { pdfjsLib } from '../utils/pdfProcessor';
+import { extractPageTextFromProxy, openPdfLoadingTask, pdfjsLib } from '../utils/pdfProcessor';
 import {
   ALL_STUDY_TAGS,
+  getPageText,
+  getPdfBlob,
   getStudyPageInfo,
   resolveStudyPageToPdfPage,
+  savePageTextBatch,
   STUDY_TAG_LABELS,
   type FocusPinRecord,
   type HighlightColor,
@@ -72,8 +72,25 @@ interface CenterCanvasProps {
   focusPins: FocusPinRecord[];
   inkStrokes: InkStrokeRecord[];
   pageJumpRequest: PageJumpRequest | null;
-  requestedDragTool?: 'none' | 'select-region' | 'image-occlusion' | 'ocr';
+  requestedDragTool?: 'none' | 'snip-card' | 'ocr';
+  requestedSnipMode?: 'image' | 'occlusion';
   onClearRequestedDragTool?: () => void;
+  activeDraftHint?: {
+    hasFront: boolean;
+    hasBack: boolean;
+    hasImage: boolean;
+    preview: string;
+  } | null;
+  savedCardToast?: {
+    cardId: string;
+    label: string;
+    pageLabel: string;
+  } | null;
+  onOpenDraftEditor?: () => void;
+  onDiscardDraft?: () => void;
+  onEditSavedCard?: (cardId: string) => void;
+  onUndoSavedCard?: (cardId: string) => void;
+  onDismissToast?: () => void;
   onPageChange: (page: number) => void;
   onJumpPage: (page: number) => void;
   onChangeZoom: (zoom: number) => void;
@@ -102,6 +119,25 @@ interface CenterCanvasProps {
   }) => void;
   onTogglePinTag?: (id: string, tag: StudyTag) => void;
   onRemoveFocusPin?: (id: string) => void;
+  onCaptureTextToFront: (text: string, page: number, rects: NormalizedRect[]) => void;
+  onCaptureTextToBack: (text: string, page: number, rects: NormalizedRect[]) => void;
+  onQuickClozeFromSelection: (text: string, page: number, rects: NormalizedRect[]) => void;
+  onCreateImageCard: (payload: {
+    page: number;
+    front: string;
+    back: string;
+    sourceQuote: string;
+    bbox: NormalizedRect;
+    imageDataUrl: string;
+    imageSide: 'front' | 'back';
+  }) => void;
+  onAttachSnipToDraft: (payload: {
+    side: 'front' | 'back';
+    page: number;
+    bbox: NormalizedRect;
+    imageDataUrl: string;
+    text: string;
+  }) => void;
   onCreateOcclusionCard?: (payload: {
     page: number;
     label: string;
@@ -113,7 +149,6 @@ interface CenterCanvasProps {
   onSaveInkStroke: (stroke: InkStrokeRecord) => void;
   onDeleteInkStroke: (id: string) => void;
   onClearInkPage: (page: number) => void;
-  onContextFlashcard: (text: string, page: number, rects: NormalizedRect[]) => void;
   onSelectionAiQuery: (payload: {
     text: string;
     page: number;
@@ -122,11 +157,6 @@ interface CenterCanvasProps {
     bbox?: NormalizedRect;
   }) => Promise<{ content: string; engineLabel: string }>;
   onSelectionAiMakeCard: (payload: {
-    text: string;
-    page: number;
-    rects: NormalizedRect[];
-  }) => Promise<number>;
-  onSelectionAiMakeMcq: (payload: {
     text: string;
     page: number;
     rects: NormalizedRect[];
@@ -163,26 +193,22 @@ const INK_HIGHLIGHT_COLORS = [
   { hex: '#84cc16', label: 'Lime Marker' },
 ];
 
-type DragToolMode = 'none' | 'ocr' | 'select-region' | 'image-occlusion';
+type DragToolMode = 'none' | 'ocr' | 'snip-card';
 type InkTool = 'pen' | 'highlighter' | 'eraser';
 
 interface PendingRegionCapture {
-  mode: 'region' | 'occlusion';
+  mode: 'image' | 'occlusion';
   page: number;
   rect: NormalizedRect;
   text: string;
   imageDataUrl: string;
+  imageSide: 'front' | 'back';
+  frontText: string;
+  backText: string;
   selectedTags: StudyTag[];
   occlusionRects: NormalizedRect[];
   label: string;
 }
-
-const INLINE_TEXT_TAGS: Array<{ tag: StudyTag; label: string; color: HighlightColor }> = [
-  { tag: 'quiz', label: 'Quiz', color: 'yellow' },
-  { tag: 'cards', label: 'Cards', color: 'cyan' },
-  { tag: 'table', label: 'Table', color: 'lime' },
-  { tag: 'summary', label: 'Summary', color: 'magenta' },
-];
 
 interface TextRunMetric {
   x: number;
@@ -255,6 +281,73 @@ function hitTestStroke(stroke: InkStrokeRecord, x: number, y: number, radius = 0
   return false;
 }
 
+/**
+ * LIFO priority render gate (max 2 concurrent page renders) so rapid scrolling
+ * across 1,000+ page PDFs prioritizes the newest visible pages and cancels
+ * scrolled-past pages before they allocate GPU canvas backing stores.
+ */
+const MAX_CONCURRENT_PAGE_RENDERS = 2;
+let activePageRenderCount = 0;
+const pendingRenderWaiters: Array<{ grant: () => void; cancel: () => void }> = [];
+
+function acquireRenderSlot(): { promise: Promise<boolean>; cancel: () => void; release: () => void } {
+  let released = false;
+  let granted = false;
+  let waiter: { grant: () => void; cancel: () => void } | null = null;
+
+  const release = () => {
+    if (released || !granted) return;
+    released = true;
+    activePageRenderCount = Math.max(0, activePageRenderCount - 1);
+    while (activePageRenderCount < MAX_CONCURRENT_PAGE_RENDERS && pendingRenderWaiters.length > 0) {
+      // LIFO: serve the most recently requested (currently visible) page first
+      const next = pendingRenderWaiters.pop();
+      if (next) next.grant();
+    }
+  };
+
+  if (activePageRenderCount < MAX_CONCURRENT_PAGE_RENDERS) {
+    activePageRenderCount += 1;
+    granted = true;
+    return {
+      promise: Promise.resolve(true),
+      cancel: () => {},
+      release,
+    };
+  }
+
+  let resolvePromise!: (ok: boolean) => void;
+  const promise = new Promise<boolean>((resolve) => {
+    resolvePromise = resolve;
+  });
+
+  waiter = {
+    grant: () => {
+      activePageRenderCount += 1;
+      granted = true;
+      resolvePromise(true);
+    },
+    cancel: () => {
+      resolvePromise(false);
+    },
+  };
+  pendingRenderWaiters.push(waiter);
+
+  return {
+    promise,
+    cancel: () => {
+      if (!waiter) return;
+      const idx = pendingRenderWaiters.indexOf(waiter);
+      if (idx >= 0) {
+        pendingRenderWaiters.splice(idx, 1);
+        waiter.cancel();
+      }
+      waiter = null;
+    },
+    release,
+  };
+}
+
 interface PdfPageCanvasProps {
   pdfProxy: PDFDocumentProxy;
   docId: string;
@@ -282,16 +375,6 @@ interface PdfPageCanvasProps {
   onTogglePinTag?: (id: string, tag: StudyTag) => void;
   onRemoveFocusPin?: (id: string) => void;
   onOpenPinOcclusion?: (pin: FocusPinRecord) => void;
-  onTogglePendingTag?: (tag: StudyTag) => void;
-  onUpdatePendingLabel?: (label: string) => void;
-  onSavePendingRegion?: () => void;
-  onCancelPendingRegion?: () => void;
-  onSwitchPendingToOcclusion?: () => void;
-  aiEnabled: boolean;
-  regionAiBusy?: boolean;
-  regionAiResponse?: { content: string; engineLabel: string } | null;
-  regionAiStatus?: string | null;
-  onRunRegionAi?: (mode: 'explain' | 'summarize' | 'ask' | 'card' | 'mcq', question?: string) => void;
   onStylusInputEvent: (pointerType: string, pressure: number) => void;
   onSaveInkStroke: (stroke: InkStrokeRecord) => void;
   onDeleteInkStroke: (id: string) => void;
@@ -331,16 +414,6 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
     onTogglePinTag,
     onRemoveFocusPin,
     onOpenPinOcclusion,
-    onTogglePendingTag,
-    onUpdatePendingLabel,
-    onSavePendingRegion,
-    onCancelPendingRegion,
-    onSwitchPendingToOcclusion,
-    aiEnabled,
-    regionAiBusy,
-    regionAiResponse,
-    regionAiStatus,
-    onRunRegionAi,
     onStylusInputEvent,
     onSaveInkStroke,
     onDeleteInkStroke,
@@ -352,7 +425,6 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
     const [dragRect, setDragRect] = useState<NormalizedRect | null>(null);
     const dragStartRef = useRef<{ x: number; y: number } | null>(null);
     const [openInlineTagId, setOpenInlineTagId] = useState<string | null>(null);
-    const [regionAiPrompt, setRegionAiPrompt] = useState('');
 
     // Live in-progress ink stroke state & text-size-adaptive highlighter refs
     const [livePoints, setLivePoints] = useState<InkStrokePoint[] | null>(null);
@@ -404,6 +476,23 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       };
     }, [isMounted, dragMode, writingMode, writingConfig.palmRejection, writingConfig.stylusOnly]);
 
+    // Release GPU canvas backing store immediately when a page tile unmounts from the window
+    useEffect(() => {
+      return () => {
+        const canvas = canvasRef.current;
+        if (canvas) {
+          canvas.width = 0;
+          canvas.height = 0;
+        }
+        const tl = textLayerRef.current;
+        if (tl) {
+          tl.innerHTML = '';
+        }
+        textRunsRef.current = [];
+        lastRenderedRef.current = null;
+      };
+    }, []);
+
     useEffect(() => {
       if (!isMounted) {
         lastRenderedRef.current = null;
@@ -420,15 +509,24 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
 
       let cancelled = false;
       let renderTask: { cancel: () => void; promise: Promise<void> } | null = null;
+      const slot = acquireRenderSlot();
 
       (async () => {
+        let page: Awaited<ReturnType<PDFDocumentProxy['getPage']>> | null = null;
         try {
-          const page = await pdfProxy.getPage(pageNumber);
+          const gotSlot = await slot.promise;
+          if (!gotSlot || cancelled) return;
+
+          page = await pdfProxy.getPage(pageNumber);
           if (cancelled) return;
 
           const baseViewport = page.getViewport({ scale: 1.0 });
           const scale = targetWidth / baseViewport.width;
-          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          // Cap canvas pixel area (~14 MB RGBA max) so high-DPR / zoomed 1,000-page PDFs never exceed GPU limits
+          const rawDpr = Math.min(window.devicePixelRatio || 1, 2);
+          const maxCanvasPixels = 3_600_000;
+          const cssArea = Math.max(1, targetWidth * (baseViewport.height * scale));
+          const dpr = Math.max(1, Math.min(rawDpr, Math.sqrt(maxCanvasPixels / cssArea)));
           const viewport = page.getViewport({ scale });
           const renderViewport = page.getViewport({ scale: scale * dpr });
 
@@ -505,11 +603,21 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
           textLayer.appendChild(frag);
         } catch {
           // Ignore cancellation on rapid scroll/zoom
+        } finally {
+          slot.release();
+          if (page) {
+            try {
+              page.cleanup();
+            } catch {
+              // ignore cleanup errors
+            }
+          }
         }
       })();
 
       return () => {
         cancelled = true;
+        slot.cancel();
         if (renderTask) {
           try {
             renderTask.cancel();
@@ -821,8 +929,8 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
                 ) : null
               )}
 
-              {/* Active Pending Region Selection Box (shows inline tag popover right next to it) */}
-              {pendingRegionForPage && pendingRegionForPage.mode === 'region' && (
+              {/* Active Pending Snip Highlight */}
+              {pendingRegionForPage && (
                 <div
                   style={{
                     left: `${pendingRegionForPage.rect.x * 100}%`,
@@ -1073,216 +1181,6 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
                   );
                 })}
 
-                {/* Inline Tag Popover Anchored Right Next to Newly Drawn Region Selection */}
-                {pendingRegionForPage && pendingRegionForPage.mode === 'region' && (
-                  <div
-                    data-ui-id="region-tag-editor"
-                    onMouseDown={(e) => e.stopPropagation()}
-                    style={
-                      pendingRegionForPage.rect.x + pendingRegionForPage.rect.w < 0.62
-                        ? {
-                            left: `${Math.min(
-                              0.68,
-                              pendingRegionForPage.rect.x + pendingRegionForPage.rect.w + 0.012
-                            ) * 100}%`,
-                            top: `${Math.max(0.02, Math.min(0.75, pendingRegionForPage.rect.y)) * 100}%`,
-                          }
-                        : {
-                            left: `${Math.max(0.02, Math.min(0.56, pendingRegionForPage.rect.x)) * 100}%`,
-                            top: `${
-                              pendingRegionForPage.rect.y + pendingRegionForPage.rect.h < 0.72
-                                ? (pendingRegionForPage.rect.y + pendingRegionForPage.rect.h + 0.012) * 100
-                                : Math.max(0.02, pendingRegionForPage.rect.y - 0.16) * 100
-                            }%`,
-                          }
-                    }
-                    className="absolute pointer-events-auto z-40 w-[268px] bg-metro-bg border border-metro-ink rounded-[2px] p-2 space-y-1.5 shadow-sm"
-                  >
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-[10px] font-mono font-semibold text-metro-accent uppercase">
-                        {aiEnabled ? 'Selection · AI & Tags' : 'Tag Selection'}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={onCancelPendingRegion}
-                        aria-label="Cancel selection"
-                        className="text-metro-muted hover:text-metro-ink cursor-pointer"
-                      >
-                        <X className="w-3 h-3" />
-                      </button>
-                    </div>
-
-                    {/* Integrated AI Quick Actions for Drawn Region (hidden when AI is off) */}
-                    {aiEnabled && (
-                      <div className="space-y-1.5 pb-1.5 border-b border-metro-border">
-                        <div className="flex items-center gap-1 flex-wrap">
-                          <button
-                            type="button"
-                            disabled={regionAiBusy}
-                            onClick={() => onRunRegionAi?.('explain')}
-                            className="h-6 px-1.5 text-[10px] font-semibold border border-metro-accent bg-metro-accent-soft text-metro-accent hover:bg-metro-accent hover:text-metro-accent-ink rounded-[2px] flex items-center gap-1 cursor-pointer disabled:opacity-45"
-                          >
-                            <Sparkles className="w-2.5 h-2.5" />
-                            <span>Explain</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={regionAiBusy}
-                            onClick={() => onRunRegionAi?.('summarize')}
-                            className="h-6 px-1.5 text-[10px] font-medium border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer disabled:opacity-45"
-                          >
-                            Summarize
-                          </button>
-                          <button
-                            type="button"
-                            disabled={regionAiBusy}
-                            onClick={() => onRunRegionAi?.('card')}
-                            className="h-6 px-1.5 text-[10px] font-medium border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer disabled:opacity-45"
-                          >
-                            +Card
-                          </button>
-                          <button
-                            type="button"
-                            disabled={regionAiBusy}
-                            onClick={() => onRunRegionAi?.('mcq')}
-                            className="h-6 px-1.5 text-[10px] font-medium border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer disabled:opacity-45"
-                          >
-                            +Quiz
-                          </button>
-                        </div>
-
-                        <form
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            if (!regionAiPrompt.trim() || regionAiBusy) return;
-                            onRunRegionAi?.('ask', regionAiPrompt.trim());
-                            setRegionAiPrompt('');
-                          }}
-                          className="flex items-center gap-1"
-                        >
-                          <input
-                            type="text"
-                            value={regionAiPrompt}
-                            onChange={(e) => setRegionAiPrompt(e.target.value)}
-                            placeholder="Ask AI about this selection..."
-                            className="flex-1 min-w-0 h-6 px-1.5 text-[11px] bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
-                          />
-                          <button
-                            type="submit"
-                            disabled={regionAiBusy || !regionAiPrompt.trim()}
-                            aria-label="Ask AI"
-                            className="h-6 w-6 flex items-center justify-center border border-metro-accent bg-metro-accent text-metro-accent-ink rounded-[2px] cursor-pointer disabled:opacity-40 shrink-0"
-                          >
-                            {regionAiBusy ? (
-                              <Loader2 className="w-3 h-3 animate-spin" />
-                            ) : (
-                              <Send className="w-3 h-3" />
-                            )}
-                          </button>
-                        </form>
-
-                        {regionAiStatus && (
-                          <div className="text-[10px] font-mono text-metro-accent bg-metro-accent-soft px-1.5 py-0.5 rounded-[2px]">
-                            {regionAiStatus}
-                          </div>
-                        )}
-
-                        {regionAiResponse && (
-                          <div className="border border-metro-border bg-metro-surface p-1.5 rounded-[2px] space-y-1">
-                            <div className="flex items-center justify-between text-[9px] font-mono text-metro-muted">
-                              <span>AI Response</span>
-                              <span>{regionAiResponse.engineLabel}</span>
-                            </div>
-                            <div className="text-[11px] text-metro-ink leading-relaxed max-h-32 overflow-y-auto whitespace-pre-wrap select-text">
-                              {regionAiResponse.content}
-                            </div>
-                            <div className="flex items-center gap-1 pt-1 border-t border-metro-border">
-                              <button
-                                type="button"
-                                onClick={() => navigator.clipboard?.writeText(regionAiResponse.content)}
-                                className="h-5 px-1.5 text-[10px] border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer"
-                              >
-                                Copy
-                              </button>
-                            </div>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    <div className="flex items-center gap-1 flex-wrap">
-                      {(
-                        [
-                          { tag: 'quiz' as StudyTag, label: 'Quiz', icon: HelpCircle },
-                          { tag: 'cards' as StudyTag, label: 'Cards', icon: Layers },
-                          { tag: 'table' as StudyTag, label: 'Table', icon: Table2 },
-                          { tag: 'summary' as StudyTag, label: 'Summary', icon: FileText },
-                        ] as const
-                      ).map((item) => {
-                        const Icon = item.icon;
-                        const active = pendingRegionForPage.selectedTags.includes(item.tag);
-                        return (
-                          <button
-                            key={item.tag}
-                            type="button"
-                            onClick={() => onTogglePendingTag?.(item.tag)}
-                            className={`h-6 px-1.5 text-[10px] font-medium border rounded-[2px] flex items-center gap-1 cursor-pointer ${
-                              active
-                                ? 'bg-metro-accent text-metro-accent-ink border-metro-accent'
-                                : 'bg-metro-surface text-metro-ink border-metro-border hover:bg-metro-surface-alt'
-                            }`}
-                          >
-                            <Icon className="w-2.5 h-2.5" />
-                            <span>{item.label}</span>
-                          </button>
-                        );
-                      })}
-                      <button
-                        type="button"
-                        onClick={onSwitchPendingToOcclusion}
-                        title="Open manual Image Occlusion masking editor for this captured selection"
-                        className="h-6 px-1.5 text-[10px] font-medium border border-metro-accent bg-metro-accent-soft text-metro-accent rounded-[2px] flex items-center gap-1 cursor-pointer"
-                      >
-                        <ImageIcon className="w-2.5 h-2.5" />
-                        <span>Mask Occlusion</span>
-                      </button>
-                    </div>
-
-                    <input
-                      type="text"
-                      value={pendingRegionForPage.label}
-                      onChange={(e) => onUpdatePendingLabel?.(e.target.value)}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          onSavePendingRegion?.();
-                        } else if (e.key === 'Escape') {
-                          onCancelPendingRegion?.();
-                        }
-                      }}
-                      placeholder="Optional label..."
-                      className="w-full h-6 px-1.5 text-[11px] bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
-                    />
-
-                    <div className="flex items-center justify-end gap-1">
-                      <button
-                        type="button"
-                        onClick={onCancelPendingRegion}
-                        className="h-6 px-2 text-[10px] border border-metro-border bg-metro-surface text-metro-muted hover:text-metro-ink rounded-[2px] cursor-pointer"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="button"
-                        onClick={onSavePendingRegion}
-                        className="h-6 px-2 text-[10px] font-semibold bg-metro-accent text-metro-accent-ink border border-metro-accent rounded-[2px] flex items-center gap-1 cursor-pointer"
-                      >
-                        <Check className="w-3 h-3" />
-                        <span>Save</span>
-                      </button>
-                    </div>
-                  </div>
-                )}
               </div>
             )}
 
@@ -1486,7 +1384,15 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   inkStrokes,
   pageJumpRequest,
   requestedDragTool,
+  requestedSnipMode,
   onClearRequestedDragTool,
+  activeDraftHint,
+  savedCardToast,
+  onOpenDraftEditor,
+  onDiscardDraft,
+  onEditSavedCard,
+  onUndoSavedCard,
+  onDismissToast,
   onPageChange,
   onJumpPage,
   onChangeZoom,
@@ -1500,14 +1406,17 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   onAddFocusPin,
   onTogglePinTag,
   onRemoveFocusPin,
+  onCaptureTextToFront,
+  onCaptureTextToBack,
+  onQuickClozeFromSelection,
+  onCreateImageCard,
+  onAttachSnipToDraft,
   onCreateOcclusionCard,
   onSaveInkStroke,
   onDeleteInkStroke,
   onClearInkPage,
-  onContextFlashcard,
   onSelectionAiQuery,
   onSelectionAiMakeCard,
-  onSelectionAiMakeMcq,
   onSwipeEdgeLeft,
   onSwipeEdgeRight,
 }) => {
@@ -1591,25 +1500,12 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       setSelectionAiOpen(false);
       setSelectionAiResponse(null);
       setSelectionAiStatus(null);
-      setRegionAiResponse(null);
-      setRegionAiStatus(null);
     }
   }, [aiEnabled]);
 
   const [dragMode, setDragMode] = useState<DragToolMode>('none');
+  const [preferredSnipMode, setPreferredSnipMode] = useState<'image' | 'occlusion'>('image');
   const [pendingRegion, setPendingRegion] = useState<PendingRegionCapture | null>(null);
-  const [regionAiBusy, setRegionAiBusy] = useState(false);
-  const [regionAiResponse, setRegionAiResponse] = useState<{
-    content: string;
-    engineLabel: string;
-  } | null>(null);
-  const [regionAiStatus, setRegionAiStatus] = useState<string | null>(null);
-
-  useEffect(() => {
-    setRegionAiResponse(null);
-    setRegionAiStatus(null);
-    setRegionAiBusy(false);
-  }, [pendingRegion?.page, pendingRegion?.rect.x, pendingRegion?.rect.y]);
   const [occMaskDrag, setOccMaskDrag] = useState<NormalizedRect | null>(null);
   const [occPreviewPeek, setOccPreviewPeek] = useState(false);
   const occImgRef = useRef<HTMLDivElement>(null);
@@ -1623,15 +1519,18 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   const programmaticScrollRef = useRef(false);
   const handledJumpNonceRef = useRef<number | null>(null);
 
-  // Honor external tool activation requests from the Selection & Highlight Studio
+  // Honor external snip/tool activation requests from the Flashcards Create studio
   useEffect(() => {
     if (requestedDragTool && requestedDragTool !== 'none') {
       setWritingMode(false);
       setDragMode(requestedDragTool);
+      if (requestedSnipMode) {
+        setPreferredSnipMode(requestedSnipMode);
+      }
       setSelectionState(null);
       onClearRequestedDragTool?.();
     }
-  }, [requestedDragTool, onClearRequestedDragTool]);
+  }, [requestedDragTool, requestedSnipMode, onClearRequestedDragTool]);
 
   // Automatic stylus detection: immediately activates stylus ink mode & keeps
   // Palm Rejection enabled so fingers continue scrolling pages smoothly.
@@ -1647,7 +1546,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     [writingConfig, onChangeWritingConfig]
   );
 
-  // Load PDFDocumentProxy whenever active doc changes
+  // Stream PDFDocumentProxy via BlobRangeTransport / direct buffer (works on iPadOS Safari & desktop without blob: URL fetch errors)
   useEffect(() => {
     let active = true;
     let taskRef: ReturnType<typeof pdfjsLib.getDocument> | null = null;
@@ -1659,12 +1558,20 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
 
     (async () => {
       try {
-        const bytes = new Uint8Array(doc.pdfData.slice(0));
-        const task = pdfjsLib.getDocument({ data: bytes });
+        const blob =
+          (await getPdfBlob(doc.id)) ??
+          (doc.pdfData ? new Blob([doc.pdfData], { type: 'application/pdf' }) : null);
+        if (!active || !blob) return;
+
+        const task = await openPdfLoadingTask(blob);
+        if (!active) {
+          await task.destroy().catch(() => {});
+          return;
+        }
         taskRef = task;
         const loaded = await task.promise;
         if (!active) {
-          await task.destroy();
+          await task.destroy().catch(() => {});
           return;
         }
         setPdfProxy(loaded);
@@ -1792,41 +1699,59 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     const scrollTop = el.scrollTop;
     const viewBottom = scrollTop + el.clientHeight;
     const viewAnchor = scrollTop + el.clientHeight * 0.32;
+    const totalPages = pageMetrics.length;
 
-    let firstVis = pageMetrics.length;
-    let lastVis = 1;
-    let activePage = currentPageRef.current;
-
-    for (const m of pageMetrics) {
-      if (m.bottom >= scrollTop && m.top <= viewBottom) {
-        if (m.page < firstVis) firstVis = m.page;
-        if (m.page > lastVis) lastVis = m.page;
+    // O(log N) binary search for first page overlapping scrollTop (scales smoothly to 5,000+ pages)
+    let lo = 0;
+    let hi = totalPages - 1;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pageMetrics[mid].bottom < scrollTop) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
       }
     }
 
+    let firstVis = pageMetrics[lo].page;
+    let lastVis = firstVis;
+    for (let i = lo; i < totalPages; i++) {
+      const m = pageMetrics[i];
+      if (m.top > viewBottom) break;
+      if (m.bottom >= scrollTop) {
+        lastVis = m.page;
+      }
+    }
+
+    let activePage = currentPageRef.current;
     // Hysteresis: only switch activePage when viewAnchor cleanly enters another page by >= 20px
-    const currentMetric = pageMetrics.find((m) => m.page === activePage);
+    const currentMetric =
+      pageMetrics[activePage - 1]?.page === activePage
+        ? pageMetrics[activePage - 1]
+        : pageMetrics.find((m) => m.page === activePage);
     const stillOnCurrent =
       currentMetric &&
       viewAnchor >= currentMetric.top - 20 &&
       viewAnchor <= currentMetric.bottom + 20;
 
     if (!stillOnCurrent) {
-      for (const m of pageMetrics) {
-        if (viewAnchor >= m.top && viewAnchor <= m.bottom + (seamlessActive ? 2 : 16)) {
-          activePage = m.page;
-          break;
+      // Binary search for page containing viewAnchor
+      let aLo = 0;
+      let aHi = totalPages - 1;
+      while (aLo < aHi) {
+        const mid = (aLo + aHi) >> 1;
+        if (pageMetrics[mid].bottom + (seamlessActive ? 2 : 16) < viewAnchor) {
+          aLo = mid + 1;
+        } else {
+          aHi = mid;
         }
       }
+      activePage = pageMetrics[aLo]?.page ?? firstVis;
     }
 
-    if (firstVis > lastVis) {
-      firstVis = activePage;
-      lastVis = activePage;
-    }
-
-    const bufferedStart = Math.max(1, firstVis - 2);
-    const bufferedEnd = Math.min(pageMetrics.length, lastVis + 2);
+    const buffer = totalPages > 80 ? 1 : 2;
+    const bufferedStart = Math.max(1, firstVis - buffer);
+    const bufferedEnd = Math.min(totalPages, lastVis + buffer);
 
     setVisibleRange((prev) =>
       prev.start === bufferedStart && prev.end === bufferedEnd
@@ -1866,7 +1791,10 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
         return;
       }
       const el = scrollContainerRef.current;
-      const metric = pageMetrics.find((m) => m.page === targetPage);
+      const metric =
+        pageMetrics[targetPage - 1]?.page === targetPage
+          ? pageMetrics[targetPage - 1]
+          : pageMetrics.find((m) => m.page === targetPage);
       if (!el || !metric) return;
 
       const visibleYOffset =
@@ -1878,11 +1806,12 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
           : Math.max(0, metric.top - 10)
       );
 
+      const buffer = pageMetrics.length > 80 ? 1 : 2;
       programmaticScrollRef.current = true;
       currentPageRef.current = targetPage;
       setVisibleRange({
-        start: Math.max(1, targetPage - 2),
-        end: Math.min(pageMetrics.length, targetPage + 2),
+        start: Math.max(1, targetPage - buffer),
+        end: Math.min(pageMetrics.length, targetPage + buffer),
       });
 
       el.scrollTop = targetY;
@@ -2032,35 +1961,55 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       }
       const imageDataUrl = cropCanvas.toDataURL('image/png');
 
-      if ((mode === 'select-region' || mode === 'image-occlusion') && doc) {
-        const pageData = doc.pages.find((p) => p.page === pageNumber);
+      if (mode === 'snip-card' && doc) {
+        let pageData =
+          doc.pages[pageNumber - 1]?.page === pageNumber
+            ? doc.pages[pageNumber - 1]
+            : doc.pages.find((p) => p.page === pageNumber);
+        // Check persisted whole-document `pageTexts` store first, then extract on-demand if still unindexed
+        if (!pageData || pageData.paragraphs.length === 0) {
+          try {
+            const stored = await getPageText(doc.id, pageNumber);
+            if (stored && stored.paragraphs.length > 0) {
+              pageData = {
+                page: stored.page,
+                width: stored.width,
+                height: stored.height,
+                fullText: stored.fullText,
+                paragraphs: stored.paragraphs,
+              };
+            } else if (pdfProxy) {
+              pageData = await extractPageTextFromProxy(pdfProxy, pageNumber);
+              savePageTextBatch(doc.id, [pageData]).catch(() => {});
+            }
+          } catch {
+            // fallback to visual label
+          }
+        }
         const overlapping =
           pageData?.paragraphs.filter((para) => rectsOverlap(para.bbox, rect)) ?? [];
         const capturedText = overlapping.map((p) => p.text).join('\n\n').trim();
         const studyLabel = getStudyPageInfo(doc, pageNumber).label;
         const firstWords = capturedText
-          ? capturedText.replace(/\s+/g, ' ').split(' ').slice(0, 6).join(' ')
-          : mode === 'image-occlusion'
-          ? `Figure Occlusion (p. ${studyLabel})`
-          : `Selected Region (p. ${studyLabel})`;
+          ? capturedText.replace(/\s+/g, ' ').split(' ').slice(0, 7).join(' ')
+          : `Figure (p. ${studyLabel})`;
 
-        const defaultTags: StudyTag[] =
-          mode === 'image-occlusion'
-            ? ['image-occlusion', 'cards']
-            : ['quiz', 'cards'];
-
-        // Start with 0 masks in Image Occlusion mode so the user draws every mask manually
         setOccPreviewPeek(false);
         setPendingRegion({
-          mode: mode === 'image-occlusion' ? 'occlusion' : 'region',
+          mode: preferredSnipMode,
           page: pageNumber,
           rect,
-          text: capturedText || `Visual selection on p. ${studyLabel}`,
+          text: capturedText || `Visual capture on p. ${studyLabel}`,
           imageDataUrl,
-          selectedTags: defaultTags,
+          imageSide: 'front',
+          frontText: '',
+          backText: capturedText ? capturedText.slice(0, 280) : '',
+          selectedTags:
+            preferredSnipMode === 'occlusion' ? ['image-occlusion', 'cards'] : ['cards'],
           occlusionRects: [],
           label: firstWords,
         });
+        setPreferredSnipMode('image');
         setDragMode('none');
         return;
       }
@@ -2086,19 +2035,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
         setDragMode('none');
       }
     },
-    [doc]
+    [doc, pdfProxy, preferredSnipMode]
   );
-
-  const togglePendingTag = useCallback((tag: StudyTag) => {
-    setPendingRegion((prev) => {
-      if (!prev) return prev;
-      const exists = prev.selectedTags.includes(tag);
-      const nextTags = exists
-        ? prev.selectedTags.filter((t) => t !== tag)
-        : [...prev.selectedTags, tag];
-      return { ...prev, selectedTags: nextTags };
-    });
-  }, []);
 
   const handleOpenPinOcclusion = useCallback((pin: FocusPinRecord) => {
     if (!pin.imageDataUrl || !pin.bbox) return;
@@ -2109,6 +2047,9 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       rect: pin.bbox,
       text: pin.text,
       imageDataUrl: pin.imageDataUrl,
+      imageSide: 'front',
+      frontText: pin.label,
+      backText: pin.text,
       selectedTags: Array.from(new Set([...(pin.tags ?? []), 'image-occlusion', 'cards'])),
       occlusionRects: pin.occlusionRects ? [...pin.occlusionRects] : [],
       label: pin.label,
@@ -2117,44 +2058,63 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
 
   const handleSavePendingRegion = useCallback(() => {
     if (!pendingRegion) return;
-    const isOcclusion =
-      pendingRegion.mode === 'occlusion' ||
-      pendingRegion.selectedTags.includes('image-occlusion');
-    if (isOcclusion && pendingRegion.occlusionRects.length === 0) {
-      return;
-    }
 
-    const baseTags: StudyTag[] =
-      pendingRegion.selectedTags.length > 0 ? pendingRegion.selectedTags : ['quiz', 'cards'];
-    const tags: StudyTag[] = isOcclusion
-      ? Array.from(new Set([...baseTags, 'image-occlusion', 'cards']))
-      : baseTags;
-    const isTable = tags.includes('table');
-
-    onAddFocusPin({
-      kind: isOcclusion ? 'image-occlusion' : isTable ? 'table' : 'zone',
-      label: pendingRegion.label.trim() || `Selection p.${pendingRegion.page}`,
-      text: pendingRegion.text,
-      page: pendingRegion.page,
-      bbox: pendingRegion.rect,
-      tags,
-      imageDataUrl: pendingRegion.imageDataUrl,
-      occlusionRects: isOcclusion ? pendingRegion.occlusionRects : undefined,
-    });
-
-    if (isOcclusion && onCreateOcclusionCard && pendingRegion.occlusionRects.length > 0) {
-      onCreateOcclusionCard({
+    if (pendingRegion.mode === 'occlusion') {
+      if (pendingRegion.occlusionRects.length === 0) return;
+      onAddFocusPin({
+        kind: 'image-occlusion',
+        label: pendingRegion.label.trim() || `Occlusion p.${pendingRegion.page}`,
+        text: pendingRegion.backText.trim() || pendingRegion.text,
         page: pendingRegion.page,
-        label: pendingRegion.label.trim() || `Image Occlusion p.${pendingRegion.page}`,
-        text: pendingRegion.text,
         bbox: pendingRegion.rect,
+        tags: ['image-occlusion', 'cards'],
         imageDataUrl: pendingRegion.imageDataUrl,
         occlusionRects: pendingRegion.occlusionRects,
       });
+      if (onCreateOcclusionCard) {
+        onCreateOcclusionCard({
+          page: pendingRegion.page,
+          label: pendingRegion.label.trim() || `Occlusion p.${pendingRegion.page}`,
+          text: pendingRegion.backText.trim() || pendingRegion.text,
+          bbox: pendingRegion.rect,
+          imageDataUrl: pendingRegion.imageDataUrl,
+          occlusionRects: pendingRegion.occlusionRects,
+        });
+      }
+      setPendingRegion(null);
+      return;
     }
 
+    // Image Flashcard mode
+    onCreateImageCard({
+      page: pendingRegion.page,
+      front:
+        pendingRegion.frontText.trim() ||
+        (pendingRegion.imageSide === 'front'
+          ? 'Identify this figure'
+          : pendingRegion.label.trim() || 'Recall this diagram'),
+      back: pendingRegion.backText.trim() || pendingRegion.label.trim() || pendingRegion.text,
+      sourceQuote: pendingRegion.text,
+      bbox: pendingRegion.rect,
+      imageDataUrl: pendingRegion.imageDataUrl,
+      imageSide: pendingRegion.imageSide,
+    });
     setPendingRegion(null);
-  }, [pendingRegion, onAddFocusPin, onCreateOcclusionCard]);
+  }, [pendingRegion, onAddFocusPin, onCreateOcclusionCard, onCreateImageCard]);
+
+  const handleSavePendingAsMarkOnly = useCallback(() => {
+    if (!pendingRegion) return;
+    onAddFocusPin({
+      kind: 'zone',
+      label: pendingRegion.label.trim() || `Snip p.${pendingRegion.page}`,
+      text: pendingRegion.text,
+      page: pendingRegion.page,
+      bbox: pendingRegion.rect,
+      tags: ['cards'],
+      imageDataUrl: pendingRegion.imageDataUrl,
+    });
+    setPendingRegion(null);
+  }, [pendingRegion, onAddFocusPin]);
 
   const removeOcclusionMask = (index: number) => {
     setPendingRegion((prev) =>
@@ -2316,7 +2276,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   };
 
   const runSelectionAiAction = async (
-    mode: 'explain' | 'summarize' | 'ask' | 'card' | 'mcq',
+    mode: 'explain' | 'summarize' | 'ask' | 'card',
     question?: string
   ) => {
     if (!selectionState) return;
@@ -2331,18 +2291,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
           rects: selectionState.rects,
         });
         setSelectionAiStatus(
-          count > 0 ? `Added ${count} card${count > 1 ? 's' : ''} to Left Recall panel.` : 'Could not create card.'
-        );
-        return;
-      }
-      if (mode === 'mcq') {
-        const count = await onSelectionAiMakeMcq({
-          text: selectionState.text,
-          page: selectionState.page,
-          rects: selectionState.rects,
-        });
-        setSelectionAiStatus(
-          count > 0 ? `Added ${count} quiz question${count > 1 ? 's' : ''} to Left Recall panel.` : 'Could not generate quiz.'
+          count > 0 ? `Added ${count} card${count > 1 ? 's' : ''} to Flashcards.` : 'Could not create card.'
         );
         return;
       }
@@ -2361,56 +2310,6 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       });
     } finally {
       setSelectionAiBusy(false);
-    }
-  };
-
-  const runRegionAiAction = async (
-    mode: 'explain' | 'summarize' | 'ask' | 'card' | 'mcq',
-    question?: string
-  ) => {
-    if (!pendingRegion) return;
-    const text = pendingRegion.text.trim() || pendingRegion.label.trim();
-    if (!text) return;
-    setRegionAiBusy(true);
-    setRegionAiStatus(null);
-    try {
-      if (mode === 'card') {
-        const count = await onSelectionAiMakeCard({
-          text,
-          page: pendingRegion.page,
-          rects: [pendingRegion.rect],
-        });
-        setRegionAiStatus(
-          count > 0 ? `Added ${count} card${count > 1 ? 's' : ''} to Recall.` : 'Could not create card.'
-        );
-        return;
-      }
-      if (mode === 'mcq') {
-        const count = await onSelectionAiMakeMcq({
-          text,
-          page: pendingRegion.page,
-          rects: [pendingRegion.rect],
-        });
-        setRegionAiStatus(
-          count > 0 ? `Added ${count} quiz Q${count > 1 ? 's' : ''} to Recall.` : 'Could not generate quiz.'
-        );
-        return;
-      }
-      const res = await onSelectionAiQuery({
-        text,
-        page: pendingRegion.page,
-        mode,
-        question,
-        bbox: pendingRegion.rect,
-      });
-      setRegionAiResponse(res);
-    } catch (err) {
-      setRegionAiResponse({
-        content: `AI Error: ${err instanceof Error ? err.message : String(err)}`,
-        engineLabel: 'System',
-      });
-    } finally {
-      setRegionAiBusy(false);
     }
   };
 
@@ -2539,53 +2438,32 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
             <Crop className="w-3.5 h-3.5" />
           </button>
 
-          {/* Selection, Table & Image Occlusion Capture Tools (Icon-only) */}
+          {/* Unified Card Snip (Image + Occlusion) & Region OCR Tools */}
           <div className="h-7 flex items-center border border-metro-border bg-metro-bg rounded-[2px] shrink-0">
             <button
               type="button"
-              data-ui-id="tool-focus-zone"
+              data-ui-id="tool-card-snip"
               onClick={() => {
                 setWritingMode(false);
-                setDragMode((m) => (m === 'select-region' ? 'none' : 'select-region'));
+                setPreferredSnipMode('image');
+                setDragMode((m) => (m === 'snip-card' ? 'none' : 'snip-card'));
                 setSelectionState(null);
               }}
-              aria-pressed={dragMode === 'select-region'}
+              aria-pressed={dragMode === 'snip-card'}
               title={
-                dragMode === 'select-region'
-                  ? 'Cancel Region Selection'
-                  : 'Select & Tag Region (Quiz, Cards, Table, Summary)'
+                dragMode === 'snip-card'
+                  ? 'Cancel Card Snip'
+                  : 'Snip for Flashcard — Drag any figure, diagram, or table for Image or Occlusion cards'
               }
-              aria-label="Select and Tag Region"
-              className={`h-full w-7 flex items-center justify-center cursor-pointer ${
-                dragMode === 'select-region'
+              aria-label="Snip Region for Flashcard"
+              className={`h-full px-2 flex items-center gap-1 text-[11px] font-medium cursor-pointer whitespace-nowrap ${
+                dragMode === 'snip-card'
                   ? 'bg-metro-accent text-metro-accent-ink'
                   : 'text-metro-ink hover:bg-metro-surface-alt'
               }`}
             >
-              <BoxSelect className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              data-ui-id="tool-image-occlusion"
-              onClick={() => {
-                setWritingMode(false);
-                setDragMode((m) => (m === 'image-occlusion' ? 'none' : 'image-occlusion'));
-                setSelectionState(null);
-              }}
-              aria-pressed={dragMode === 'image-occlusion'}
-              title={
-                dragMode === 'image-occlusion'
-                  ? 'Cancel Image Occlusion'
-                  : 'Image Occlusion Capture — Drag over a figure or table to mask & create occlusion cards'
-              }
-              aria-label="Image Occlusion Tool"
-              className={`h-full w-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
-                dragMode === 'image-occlusion'
-                  ? 'bg-metro-accent text-metro-accent-ink'
-                  : 'text-metro-ink hover:bg-metro-surface-alt'
-              }`}
-            >
-              <ImageIcon className="w-3.5 h-3.5" />
+              <Scissors className="w-3.5 h-3.5 shrink-0" />
+              <span className="hidden md:inline">Snip</span>
             </button>
             <button
               type="button"
@@ -2599,7 +2477,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
               title={
                 dragMode === 'ocr'
                   ? 'Cancel Region OCR'
-                  : 'Region OCR — Drag across any PDF area to extract text locally'
+                  : 'Region OCR — Drag across scanned PDF text to extract locally'
               }
               aria-label="Region OCR"
               className={`h-full w-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
@@ -2612,30 +2490,211 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
             </button>
           </div>
 
-          {/* Writing & Stylus Annotation Mode Toggle (Icon-only) */}
-          <button
-            type="button"
-            data-ui-id="tool-writing-mode"
-            onClick={() => {
-              setDragMode('none');
-              setSelectionState(null);
-              setWritingMode((v) => !v);
-            }}
-            aria-pressed={writingMode}
-            title={
+          {/* Inline Expandable/Collapsible Annotation Capsule inside the main toolbar */}
+          <div
+            data-ui-id="writing-annotation-bar"
+            className={`h-7 flex items-center border rounded-[2px] shrink-0 transition-colors duration-200 ${
               writingMode
-                ? 'Exit Writing & Stylus Annotation Mode'
-                : 'Writing Mode — Pen, Ink Highlighter, Eraser, Stylus Detection & Palm Rejection'
-            }
-            aria-label="Writing and Annotation Mode"
-            className={`h-7 w-7 flex items-center justify-center border rounded-[2px] shrink-0 cursor-pointer ${
-              writingMode
-                ? 'bg-metro-accent text-metro-accent-ink border-metro-accent'
-                : 'bg-metro-bg text-metro-ink border-metro-border hover:bg-metro-surface-alt'
+                ? 'border-metro-accent bg-metro-bg'
+                : 'border-metro-border bg-metro-bg'
             }`}
           >
-            <PenTool className="w-3.5 h-3.5" />
-          </button>
+            <button
+              type="button"
+              data-ui-id="tool-writing-mode"
+              onClick={() => {
+                setDragMode('none');
+                setSelectionState(null);
+                setWritingMode((v) => !v);
+              }}
+              aria-pressed={writingMode}
+              aria-expanded={writingMode}
+              title={
+                writingMode
+                  ? 'Collapse Annotation Tools & Exit Writing Mode'
+                  : 'Expand Annotation Tools — Pen, Smart Highlighter, Eraser & Stylus Ink'
+              }
+              aria-label="Writing and Annotation Mode"
+              className={`h-full w-7 flex items-center justify-center shrink-0 cursor-pointer transition-colors ${
+                writingMode
+                  ? 'bg-metro-accent text-metro-accent-ink'
+                  : 'text-metro-ink hover:bg-metro-surface-alt'
+              }`}
+            >
+              <PenTool className="w-3.5 h-3.5" />
+            </button>
+
+            <div
+              aria-hidden={!writingMode}
+              className={`h-full flex items-center overflow-hidden transition-[max-width,opacity] duration-200 ease-out ${
+                writingMode
+                  ? 'max-w-[540px] opacity-100'
+                  : 'max-w-0 opacity-0 pointer-events-none'
+              }`}
+            >
+              <div className="h-full flex items-center shrink-0">
+                {/* Ink Tools (Pen / Smart Highlighter / Eraser) */}
+                <button
+                  type="button"
+                  tabIndex={writingMode ? 0 : -1}
+                  onClick={() => setInkTool('pen')}
+                  aria-pressed={inkTool === 'pen'}
+                  title="Pen"
+                  aria-label="Pen Tool"
+                  className={`h-full w-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
+                    inkTool === 'pen'
+                      ? 'bg-metro-accent-soft text-metro-accent'
+                      : 'text-metro-ink hover:bg-metro-surface-alt'
+                  }`}
+                >
+                  <PenTool className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  tabIndex={writingMode ? 0 : -1}
+                  onClick={() => setInkTool('highlighter')}
+                  aria-pressed={inkTool === 'highlighter'}
+                  title="Smart Highlighter (auto-adapts to text size)"
+                  aria-label="Smart Highlighter Tool"
+                  className={`h-full w-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
+                    inkTool === 'highlighter'
+                      ? 'bg-metro-accent-soft text-metro-accent'
+                      : 'text-metro-ink hover:bg-metro-surface-alt'
+                  }`}
+                >
+                  <Highlighter className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  tabIndex={writingMode ? 0 : -1}
+                  onClick={() => setInkTool('eraser')}
+                  aria-pressed={inkTool === 'eraser'}
+                  title="Eraser"
+                  aria-label="Eraser Tool"
+                  className={`h-full w-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
+                    inkTool === 'eraser'
+                      ? 'bg-metro-accent-soft text-metro-accent'
+                      : 'text-metro-ink hover:bg-metro-surface-alt'
+                  }`}
+                >
+                  <Eraser className="w-3.5 h-3.5" />
+                </button>
+
+                {/* Color Dots */}
+                {inkTool !== 'eraser' && (
+                  <div className="h-full px-1.5 flex items-center gap-1.5 border-l border-metro-border">
+                    {activeStrokeColors.map((sw) => (
+                      <button
+                        key={sw.hex}
+                        type="button"
+                        tabIndex={writingMode ? 0 : -1}
+                        onClick={() =>
+                          onChangeWritingConfig(
+                            inkTool === 'highlighter'
+                              ? { ...writingConfig, highlighterColor: sw.hex }
+                              : { ...writingConfig, penColor: sw.hex }
+                          )
+                        }
+                        title={sw.label}
+                        aria-label={sw.label}
+                        style={{ backgroundColor: sw.hex }}
+                        className={`w-3.5 h-3.5 rounded-full cursor-pointer ${
+                          currentStrokeColor === sw.hex
+                            ? 'ring-2 ring-offset-1 ring-metro-accent'
+                            : 'border border-black/20 opacity-85 hover:opacity-100'
+                        }`}
+                      />
+                    ))}
+                  </div>
+                )}
+
+                {/* Pen Size Slider with Realtime Visual & Numeric Indicators */}
+                {inkTool === 'pen' && (
+                  <div
+                    data-ui-id="pen-size-slider-control"
+                    title={`Pen thickness: ${writingConfig.penWidth.toFixed(1)} pt`}
+                    className="h-full px-2 flex items-center gap-1.5 border-l border-metro-border"
+                  >
+                    <span
+                      aria-hidden="true"
+                      className="w-3.5 h-3.5 flex items-center justify-center shrink-0"
+                    >
+                      <span
+                        style={{
+                          width: `${inlinePenDotPx}px`,
+                          height: `${inlinePenDotPx}px`,
+                          backgroundColor: writingConfig.penColor,
+                        }}
+                        className="rounded-full transition-[width,height] duration-75"
+                      />
+                    </span>
+                    <input
+                      type="range"
+                      tabIndex={writingMode ? 0 : -1}
+                      min={0.6}
+                      max={8}
+                      step={0.2}
+                      value={writingConfig.penWidth}
+                      aria-label="Pen size"
+                      onPointerDown={() => setIsAdjustingPenSize(true)}
+                      onPointerUp={() => setIsAdjustingPenSize(false)}
+                      onPointerCancel={() => setIsAdjustingPenSize(false)}
+                      onBlur={() => setIsAdjustingPenSize(false)}
+                      onKeyDown={() => setIsAdjustingPenSize(true)}
+                      onKeyUp={() => setIsAdjustingPenSize(false)}
+                      onChange={(e) =>
+                        onChangeWritingConfig({
+                          ...writingConfig,
+                          penWidth: parseFloat(e.target.value),
+                        })
+                      }
+                      className="w-20 sm:w-24 h-1 accent-metro-accent cursor-pointer"
+                    />
+                    <span
+                      data-ui-id="pen-size-readout"
+                      className="w-6 text-right text-[10px] font-mono tabular-nums text-metro-muted select-none shrink-0"
+                    >
+                      {writingConfig.penWidth.toFixed(1)}
+                    </span>
+                  </div>
+                )}
+
+                {/* Undo, Clear & Collapse */}
+                <button
+                  type="button"
+                  tabIndex={writingMode ? 0 : -1}
+                  onClick={handleUndoCurrentPageInk}
+                  disabled={currentPageStrokes.length === 0}
+                  title="Undo last stroke"
+                  aria-label="Undo ink stroke"
+                  className="h-full w-7 flex items-center justify-center border-l border-metro-border text-metro-ink hover:bg-metro-surface-alt disabled:opacity-35 cursor-pointer"
+                >
+                  <Undo2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  tabIndex={writingMode ? 0 : -1}
+                  onClick={() => onClearInkPage(currentPage)}
+                  disabled={currentPageStrokes.length === 0}
+                  title="Clear annotations on this page"
+                  aria-label="Clear ink on page"
+                  className="h-full w-7 flex items-center justify-center border-l border-metro-border text-metro-danger hover:bg-metro-surface-alt disabled:opacity-35 cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  tabIndex={writingMode ? 0 : -1}
+                  onClick={() => setWritingMode(false)}
+                  title="Collapse annotation tools"
+                  aria-label="Collapse annotation tools"
+                  className="h-full w-6 flex items-center justify-center border-l border-metro-border text-metro-muted hover:text-metro-ink hover:bg-metro-surface-alt cursor-pointer"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
 
         {/* Right side: Active drag cue + Info Guide button */}
@@ -2644,9 +2703,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
             <span className="hidden sm:inline text-[11px] font-medium text-metro-accent whitespace-nowrap">
               {dragMode === 'ocr'
                 ? 'Drag box for OCR'
-                : dragMode === 'image-occlusion'
-                ? 'Drag figure for Occlusion'
-                : 'Drag region to Tag'}
+                : 'Drag over any figure or section to snip'}
             </span>
           )}
 
@@ -2663,176 +2720,11 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
         </div>
       </div>
 
-      {/* Streamlined Annotation Strip (Pen, Auto-Sizing Highlighter, Eraser, Colors, Undo/Clear) */}
-      {writingMode && (
-        <div
-          data-ui-id="writing-annotation-bar"
-          className="h-9 px-2 bg-metro-surface-alt border-b border-metro-border flex items-center justify-between gap-2 shrink-0 overflow-x-auto no-scrollbar"
-        >
-          <div className="flex items-center gap-1.5 shrink-0">
-            {/* Core Ink Tools */}
-            <div className="h-7 flex items-center border border-metro-border bg-metro-bg rounded-[2px]">
-              <button
-                type="button"
-                onClick={() => setInkTool('pen')}
-                aria-pressed={inkTool === 'pen'}
-                title="Pen"
-                aria-label="Pen Tool"
-                className={`h-full w-7 flex items-center justify-center cursor-pointer ${
-                  inkTool === 'pen'
-                    ? 'bg-metro-accent text-metro-accent-ink'
-                    : 'text-metro-ink hover:bg-metro-surface-alt'
-                }`}
-              >
-                <PenTool className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setInkTool('highlighter')}
-                aria-pressed={inkTool === 'highlighter'}
-                title="Smart Highlighter (auto-adapts to text size)"
-                aria-label="Smart Highlighter Tool"
-                className={`h-full w-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
-                  inkTool === 'highlighter'
-                    ? 'bg-metro-accent text-metro-accent-ink'
-                    : 'text-metro-ink hover:bg-metro-surface-alt'
-                }`}
-              >
-                <Highlighter className="w-3.5 h-3.5" />
-              </button>
-              <button
-                type="button"
-                onClick={() => setInkTool('eraser')}
-                aria-pressed={inkTool === 'eraser'}
-                title="Eraser"
-                aria-label="Eraser Tool"
-                className={`h-full w-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
-                  inkTool === 'eraser'
-                    ? 'bg-metro-accent text-metro-accent-ink'
-                    : 'text-metro-ink hover:bg-metro-surface-alt'
-                }`}
-              >
-                <Eraser className="w-3.5 h-3.5" />
-              </button>
-            </div>
-
-            {/* Color Dots */}
-            {inkTool !== 'eraser' && (
-              <div className="h-7 px-1.5 flex items-center gap-1.5 border border-metro-border bg-metro-bg rounded-[2px]">
-                {activeStrokeColors.map((sw) => (
-                  <button
-                    key={sw.hex}
-                    type="button"
-                    onClick={() =>
-                      onChangeWritingConfig(
-                        inkTool === 'highlighter'
-                          ? { ...writingConfig, highlighterColor: sw.hex }
-                          : { ...writingConfig, penColor: sw.hex }
-                      )
-                    }
-                    title={sw.label}
-                    aria-label={sw.label}
-                    style={{ backgroundColor: sw.hex }}
-                    className={`w-3.5 h-3.5 rounded-full cursor-pointer ${
-                      currentStrokeColor === sw.hex
-                        ? 'ring-2 ring-offset-1 ring-metro-accent'
-                        : 'border border-black/20 opacity-85 hover:opacity-100'
-                    }`}
-                  />
-                ))}
-              </div>
-            )}
-
-            {/* Pen Size Slider with Realtime Visual & Numeric Indicators */}
-            {inkTool === 'pen' && (
-              <div
-                data-ui-id="pen-size-slider-control"
-                title={`Pen thickness: ${writingConfig.penWidth.toFixed(1)} pt`}
-                className="h-7 px-2 flex items-center gap-2 border border-metro-border bg-metro-bg rounded-[2px]"
-              >
-                <span
-                  aria-hidden="true"
-                  className="w-4 h-4 flex items-center justify-center shrink-0"
-                >
-                  <span
-                    style={{
-                      width: `${inlinePenDotPx}px`,
-                      height: `${inlinePenDotPx}px`,
-                      backgroundColor: writingConfig.penColor,
-                    }}
-                    className="rounded-full transition-[width,height] duration-75"
-                  />
-                </span>
-                <input
-                  type="range"
-                  min={0.6}
-                  max={8}
-                  step={0.2}
-                  value={writingConfig.penWidth}
-                  aria-label="Pen size"
-                  onPointerDown={() => setIsAdjustingPenSize(true)}
-                  onPointerUp={() => setIsAdjustingPenSize(false)}
-                  onPointerCancel={() => setIsAdjustingPenSize(false)}
-                  onBlur={() => setIsAdjustingPenSize(false)}
-                  onKeyDown={() => setIsAdjustingPenSize(true)}
-                  onKeyUp={() => setIsAdjustingPenSize(false)}
-                  onChange={(e) =>
-                    onChangeWritingConfig({
-                      ...writingConfig,
-                      penWidth: parseFloat(e.target.value),
-                    })
-                  }
-                  className="w-24 sm:w-28 h-1 accent-metro-accent cursor-pointer"
-                />
-                <span
-                  data-ui-id="pen-size-readout"
-                  className="w-7 text-right text-[10px] font-mono tabular-nums text-metro-muted select-none shrink-0"
-                >
-                  {writingConfig.penWidth.toFixed(1)}
-                </span>
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={handleUndoCurrentPageInk}
-              disabled={currentPageStrokes.length === 0}
-              title="Undo last stroke"
-              aria-label="Undo ink stroke"
-              className="h-7 w-7 flex items-center justify-center border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface disabled:opacity-35 rounded-[2px] cursor-pointer"
-            >
-              <Undo2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => onClearInkPage(currentPage)}
-              disabled={currentPageStrokes.length === 0}
-              title="Clear annotations on this page"
-              aria-label="Clear ink on page"
-              className="h-7 w-7 flex items-center justify-center border border-metro-border bg-metro-bg text-metro-danger hover:bg-metro-surface disabled:opacity-35 rounded-[2px] cursor-pointer"
-            >
-              <Trash2 className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setWritingMode(false)}
-              title="Close annotation bar"
-              aria-label="Close annotation bar"
-              className="h-7 w-7 flex items-center justify-center border border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink rounded-[2px] cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        </div>
-      )}
-
       {/* Realtime True-to-Scale Pen Stroke Preview while sliding */}
       {writingMode && inkTool === 'pen' && isAdjustingPenSize && (
         <div
           data-ui-id="pen-size-live-preview"
-          className="absolute top-[84px] left-1/2 -translate-x-1/2 z-40 pointer-events-none flex items-center gap-3 px-3.5 py-2 bg-metro-bg/95 border border-metro-border shadow-md rounded-[2px]"
+          className="absolute top-[48px] left-1/2 -translate-x-1/2 z-40 pointer-events-none flex items-center gap-3 px-3.5 py-2 bg-metro-bg/95 border border-metro-border shadow-md rounded-[2px]"
         >
           <span className="w-6 h-6 flex items-center justify-center shrink-0">
             <span
@@ -3001,70 +2893,102 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
         </div>
       )}
 
-      {/* Dedicated Manual Image Occlusion Masking Modal */}
-      {pendingRegion && pendingRegion.mode === 'occlusion' && (
+      {/* Unified Snip Card Studio Modal (Image Flashcard + Image Occlusion + Attach to Draft) */}
+      {pendingRegion && (
         <div
-          data-ui-id="image-occlusion-modal"
-          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+          data-ui-id="snip-card-modal"
+          className="fixed inset-0 z-50 bg-black/55 flex items-center justify-center p-4"
           onClick={() => setPendingRegion(null)}
         >
           <div
             role="dialog"
             aria-modal="true"
-            aria-label="Manual Image Occlusion Masking Editor"
+            aria-label="Snip Flashcard Studio"
             onClick={(e) => e.stopPropagation()}
             className="w-full max-w-2xl max-h-[90dvh] bg-metro-bg border border-metro-ink rounded-[2px] flex flex-col overflow-hidden"
           >
-            {/* Header */}
+            {/* Header with 2-way Card Mode Switch */}
             <div className="h-11 px-3.5 bg-metro-surface border-b border-metro-border flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-2 min-w-0">
-                <ImageIcon className="w-4 h-4 text-metro-accent shrink-0" />
-                <span className="text-xs font-bold text-metro-ink truncate">
-                  Image Occlusion Masker · p. {getStudyPageInfo(doc, pendingRegion.page).label}
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="flex items-center border border-metro-border bg-metro-bg rounded-[2px] shrink-0">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingRegion((prev) => (prev ? { ...prev, mode: 'image' } : prev))
+                    }
+                    className={`h-7 px-2.5 text-[11px] font-semibold cursor-pointer whitespace-nowrap ${
+                      pendingRegion.mode === 'image'
+                        ? 'bg-metro-accent text-metro-accent-ink'
+                        : 'text-metro-muted hover:text-metro-ink'
+                    }`}
+                  >
+                    Image Card
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingRegion((prev) => (prev ? { ...prev, mode: 'occlusion' } : prev))
+                    }
+                    className={`h-7 px-2.5 text-[11px] font-semibold border-l border-metro-border cursor-pointer whitespace-nowrap ${
+                      pendingRegion.mode === 'occlusion'
+                        ? 'bg-metro-accent text-metro-accent-ink'
+                        : 'text-metro-muted hover:text-metro-ink'
+                    }`}
+                  >
+                    Occlusion
+                  </button>
+                </div>
+                <span className="text-[11px] font-mono tabular-nums text-metro-muted truncate">
+                  p. {getStudyPageInfo(doc, pendingRegion.page).label}
                 </span>
               </div>
+
               <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setOccPreviewPeek((v) => !v)}
-                  title={occPreviewPeek ? 'Solid masks' : 'Peek underneath masks'}
-                  className={`h-7 px-2 text-[11px] border rounded-[2px] flex items-center gap-1 cursor-pointer ${
-                    occPreviewPeek
-                      ? 'bg-metro-accent-soft text-metro-accent border-metro-accent font-medium'
-                      : 'bg-metro-bg text-metro-ink border-metro-border hover:bg-metro-surface-alt'
-                  }`}
-                >
-                  {occPreviewPeek ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
-                  <span>{occPreviewPeek ? 'Peeking' : 'Peek'}</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={undoOcclusionMask}
-                  disabled={pendingRegion.occlusionRects.length === 0}
-                  title="Undo last mask"
-                  aria-label="Undo last mask"
-                  className="h-7 w-7 flex items-center justify-center border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt disabled:opacity-35 rounded-[2px] cursor-pointer"
-                >
-                  <Undo2 className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  onClick={() =>
-                    setPendingRegion((prev) =>
-                      prev ? { ...prev, occlusionRects: [] } : prev
-                    )
-                  }
-                  disabled={pendingRegion.occlusionRects.length === 0}
-                  title="Clear all masks"
-                  aria-label="Clear all masks"
-                  className="h-7 w-7 flex items-center justify-center border border-metro-border bg-metro-bg text-metro-danger hover:bg-metro-surface-alt disabled:opacity-35 rounded-[2px] cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
+                {pendingRegion.mode === 'occlusion' && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setOccPreviewPeek((v) => !v)}
+                      title={occPreviewPeek ? 'Solid masks' : 'Peek underneath masks'}
+                      className={`h-7 px-2 text-[11px] border rounded-[2px] flex items-center gap-1 cursor-pointer ${
+                        occPreviewPeek
+                          ? 'bg-metro-accent-soft text-metro-accent border-metro-accent font-medium'
+                          : 'bg-metro-bg text-metro-ink border-metro-border hover:bg-metro-surface-alt'
+                      }`}
+                    >
+                      {occPreviewPeek ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      <span>{occPreviewPeek ? 'Peeking' : 'Peek'}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={undoOcclusionMask}
+                      disabled={pendingRegion.occlusionRects.length === 0}
+                      title="Undo last mask"
+                      aria-label="Undo last mask"
+                      className="h-7 w-7 flex items-center justify-center border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt disabled:opacity-35 rounded-[2px] cursor-pointer"
+                    >
+                      <Undo2 className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setPendingRegion((prev) =>
+                          prev ? { ...prev, occlusionRects: [] } : prev
+                        )
+                      }
+                      disabled={pendingRegion.occlusionRects.length === 0}
+                      title="Clear all masks"
+                      aria-label="Clear all masks"
+                      className="h-7 w-7 flex items-center justify-center border border-metro-border bg-metro-bg text-metro-danger hover:bg-metro-surface-alt disabled:opacity-35 rounded-[2px] cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                    </button>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => setPendingRegion(null)}
-                  aria-label="Close Image Occlusion Editor"
+                  aria-label="Close Snip Studio"
                   className="h-7 w-7 flex items-center justify-center border border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink rounded-[2px] cursor-pointer"
                 >
                   <X className="w-3.5 h-3.5" />
@@ -3072,65 +2996,92 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
               </div>
             </div>
 
-            {/* Instruction Strip */}
+            {/* Subtle Mode Cue */}
             <div className="px-3.5 py-1.5 bg-metro-surface-alt border-b border-metro-border flex items-center justify-between gap-2 text-[11px] shrink-0">
-              <span className="text-metro-ink">
-                Click and drag directly over any label, cell, or region on the captured image to mask it manually.
-              </span>
-              <span className="font-mono font-semibold text-metro-accent whitespace-nowrap">
-                {pendingRegion.occlusionRects.length} mask{pendingRegion.occlusionRects.length === 1 ? '' : 's'}
-              </span>
+              {pendingRegion.mode === 'occlusion' ? (
+                <>
+                  <span className="text-metro-ink">
+                    Drag directly over labels or regions on the image to hide them.
+                  </span>
+                  <span className="font-mono tabular-nums font-semibold text-metro-accent whitespace-nowrap">
+                    {pendingRegion.occlusionRects.length} mask{pendingRegion.occlusionRects.length === 1 ? '' : 's'}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="text-metro-ink">
+                    Save as an Image flashcard, or attach this snip to your Front/Back draft.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingRegion((prev) =>
+                        prev
+                          ? { ...prev, imageSide: prev.imageSide === 'front' ? 'back' : 'front' }
+                          : prev
+                      )
+                    }
+                    className="h-6 px-2 border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface text-[11px] font-medium rounded-[2px] flex items-center gap-1 cursor-pointer whitespace-nowrap shrink-0"
+                  >
+                    <FlipHorizontal2 className="w-3 h-3 text-metro-accent" />
+                    <span>Image on {pendingRegion.imageSide === 'front' ? 'Front' : 'Back'}</span>
+                  </button>
+                </>
+              )}
             </div>
 
-            {/* Pixel-Accurate Interactive Captured Image Surface */}
-            <div className="flex-1 overflow-auto p-4 bg-metro-surface-alt flex items-center justify-center min-h-[220px]">
+            {/* Captured Image Surface (Interactive Masking in Occlusion Mode, Clean Preview in Image Mode) */}
+            <div className="flex-1 overflow-auto p-4 bg-metro-surface-alt flex items-center justify-center min-h-[180px]">
               <div
                 ref={occImgRef}
-                onPointerDown={handleOccPointerDown}
-                onPointerMove={handleOccPointerMove}
-                onPointerUp={handleOccPointerUp}
-                onPointerCancel={handleOccPointerUp}
-                className="relative inline-block border border-metro-ink bg-white select-none cursor-crosshair touch-none leading-none"
+                onPointerDown={pendingRegion.mode === 'occlusion' ? handleOccPointerDown : undefined}
+                onPointerMove={pendingRegion.mode === 'occlusion' ? handleOccPointerMove : undefined}
+                onPointerUp={pendingRegion.mode === 'occlusion' ? handleOccPointerUp : undefined}
+                onPointerCancel={pendingRegion.mode === 'occlusion' ? handleOccPointerUp : undefined}
+                className={`relative inline-block border border-metro-ink bg-white select-none leading-none ${
+                  pendingRegion.mode === 'occlusion' ? 'cursor-crosshair touch-none' : ''
+                }`}
               >
                 <img
                   src={pendingRegion.imageDataUrl}
-                  alt="Captured PDF image for manual occlusion masking"
+                  alt="Captured PDF region for flashcard"
                   draggable={false}
-                  className="block max-w-full max-h-[50dvh] w-auto h-auto pointer-events-none"
+                  className="block max-w-full max-h-[42dvh] w-auto h-auto pointer-events-none"
                 />
 
-                {pendingRegion.occlusionRects.map((mask, idx) => (
-                  <div
-                    key={idx}
-                    style={{
-                      left: `${mask.x * 100}%`,
-                      top: `${mask.y * 100}%`,
-                      width: `${mask.w * 100}%`,
-                      height: `${mask.h * 100}%`,
-                    }}
-                    className={`absolute border flex items-center justify-center text-[10px] font-mono font-bold ${
-                      occPreviewPeek
-                        ? 'bg-metro-accent/25 border-metro-accent text-metro-accent'
-                        : 'bg-metro-accent border-white text-white'
-                    }`}
-                  >
-                    <span>#{idx + 1}</span>
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        removeOcclusionMask(idx);
+                {pendingRegion.mode === 'occlusion' &&
+                  pendingRegion.occlusionRects.map((mask, idx) => (
+                    <div
+                      key={idx}
+                      style={{
+                        left: `${mask.x * 100}%`,
+                        top: `${mask.y * 100}%`,
+                        width: `${mask.w * 100}%`,
+                        height: `${mask.h * 100}%`,
                       }}
-                      title={`Remove mask #${idx + 1}`}
-                      aria-label={`Remove mask ${idx + 1}`}
-                      className="absolute -top-2 -right-2 w-4 h-4 bg-metro-ink text-metro-bg border border-white rounded-[1px] flex items-center justify-center cursor-pointer hover:bg-metro-danger"
+                      className={`absolute border flex items-center justify-center text-[10px] font-mono font-bold ${
+                        occPreviewPeek
+                          ? 'bg-metro-accent/25 border-metro-accent text-metro-accent'
+                          : 'bg-metro-accent border-white text-white'
+                      }`}
                     >
-                      <X className="w-2.5 h-2.5" />
-                    </button>
-                  </div>
-                ))}
+                      <span>#{idx + 1}</span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          removeOcclusionMask(idx);
+                        }}
+                        title={`Remove mask #${idx + 1}`}
+                        aria-label={`Remove mask ${idx + 1}`}
+                        className="absolute -top-2 -right-2 w-4 h-4 bg-metro-ink text-metro-bg border border-white rounded-[1px] flex items-center justify-center cursor-pointer hover:bg-metro-danger"
+                      >
+                        <X className="w-2.5 h-2.5" />
+                      </button>
+                    </div>
+                  ))}
 
-                {occMaskDrag && (
+                {pendingRegion.mode === 'occlusion' && occMaskDrag && (
                   <div
                     style={{
                       left: `${occMaskDrag.x * 100}%`,
@@ -3144,18 +3095,119 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
               </div>
             </div>
 
-            {/* Footer Controls */}
-            <div className="p-3 bg-metro-surface border-t border-metro-border space-y-2 shrink-0">
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                <input
-                  type="text"
-                  value={pendingRegion.label}
-                  onChange={(e) =>
-                    setPendingRegion((prev) => (prev ? { ...prev, label: e.target.value } : prev))
-                  }
-                  placeholder="Card title (e.g. Brachial Plexus Branches)"
-                  className="flex-1 h-8 px-2.5 text-xs bg-metro-bg border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
-                />
+            {/* Footer Inputs & Actions */}
+            <div className="p-3 bg-metro-surface border-t border-metro-border space-y-2.5 shrink-0">
+              {pendingRegion.mode === 'image' ? (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-metro-muted">
+                      Front Prompt {pendingRegion.imageSide === 'front' ? '(optional caption)' : ''}
+                    </label>
+                    <input
+                      type="text"
+                      value={pendingRegion.frontText}
+                      onChange={(e) =>
+                        setPendingRegion((prev) =>
+                          prev ? { ...prev, frontText: e.target.value } : prev
+                        )
+                      }
+                      placeholder={
+                        pendingRegion.imageSide === 'front'
+                          ? 'e.g. Identify this structure'
+                          : 'e.g. Draw or recall this pathway'
+                      }
+                      className="w-full h-8 px-2.5 text-xs bg-metro-bg border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="block text-[11px] font-medium text-metro-muted">
+                      Back Answer {pendingRegion.imageSide === 'back' ? '(optional note)' : ''}
+                    </label>
+                    <input
+                      type="text"
+                      value={pendingRegion.backText}
+                      onChange={(e) =>
+                        setPendingRegion((prev) =>
+                          prev ? { ...prev, backText: e.target.value } : prev
+                        )
+                      }
+                      placeholder="Answer or explanation..."
+                      className="w-full h-8 px-2.5 text-xs bg-metro-bg border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
+                    />
+                  </div>
+                </div>
+              ) : (
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                  <input
+                    type="text"
+                    value={pendingRegion.label}
+                    onChange={(e) =>
+                      setPendingRegion((prev) => (prev ? { ...prev, label: e.target.value } : prev))
+                    }
+                    placeholder="Card title (e.g. Brachial Plexus Branches)"
+                    className="h-8 px-2.5 text-xs bg-metro-bg border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
+                  />
+                  <input
+                    type="text"
+                    value={pendingRegion.backText}
+                    onChange={(e) =>
+                      setPendingRegion((prev) =>
+                        prev ? { ...prev, backText: e.target.value } : prev
+                      )
+                    }
+                    placeholder="Optional back notes / answer key..."
+                    className="h-8 px-2.5 text-xs bg-metro-bg border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
+                  />
+                </div>
+              )}
+
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  {pendingRegion.mode === 'image' && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAttachSnipToDraft({
+                            side: 'front',
+                            page: pendingRegion.page,
+                            bbox: pendingRegion.rect,
+                            imageDataUrl: pendingRegion.imageDataUrl,
+                            text: pendingRegion.text,
+                          });
+                          setPendingRegion(null);
+                        }}
+                        className="h-7 px-2 text-[11px] border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer whitespace-nowrap"
+                      >
+                        Send to Draft Front
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onAttachSnipToDraft({
+                            side: 'back',
+                            page: pendingRegion.page,
+                            bbox: pendingRegion.rect,
+                            imageDataUrl: pendingRegion.imageDataUrl,
+                            text: pendingRegion.text,
+                          });
+                          setPendingRegion(null);
+                        }}
+                        className="h-7 px-2 text-[11px] border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer whitespace-nowrap"
+                      >
+                        Send to Draft Back
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleSavePendingAsMarkOnly}
+                    className="h-7 px-2 text-[11px] text-metro-muted hover:text-metro-ink cursor-pointer whitespace-nowrap"
+                  >
+                    Save as Mark
+                  </button>
+                </div>
+
                 <div className="flex items-center gap-1.5 shrink-0">
                   <button
                     type="button"
@@ -3166,15 +3218,19 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                   </button>
                   <button
                     type="button"
-                    disabled={pendingRegion.occlusionRects.length === 0}
+                    disabled={
+                      pendingRegion.mode === 'occlusion' && pendingRegion.occlusionRects.length === 0
+                    }
                     onClick={handleSavePendingRegion}
-                    className="h-8 px-3.5 text-xs font-semibold bg-metro-accent text-metro-accent-ink border border-metro-accent rounded-[2px] flex items-center gap-1.5 cursor-pointer disabled:opacity-45"
+                    className="h-8 px-3.5 text-xs font-semibold bg-metro-accent text-metro-accent-ink border border-metro-accent rounded-[2px] flex items-center gap-1.5 cursor-pointer disabled:opacity-45 whitespace-nowrap"
                   >
                     <Check className="w-3.5 h-3.5" />
                     <span>
-                      {pendingRegion.occlusionRects.length === 0
-                        ? 'Draw at least 1 mask'
-                        : `Save Occlusion Card (${pendingRegion.occlusionRects.length})`}
+                      {pendingRegion.mode === 'occlusion'
+                        ? pendingRegion.occlusionRects.length === 0
+                          ? 'Draw at least 1 mask'
+                          : `Save Occlusion (${pendingRegion.occlusionRects.length})`
+                        : 'Save Image Card'}
                     </span>
                   </button>
                 </div>
@@ -3226,7 +3282,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                     setOcrCopied(true);
                     setTimeout(() => setOcrCopied(false), 1500);
                   }}
-                  className="h-6 px-2 text-[11px] border border-metro-border bg-metro-bg hover:bg-metro-surface-alt flex items-center gap-1 cursor-pointer"
+                  className="h-6 px-2 text-[11px] border border-metro-border bg-metro-bg hover:bg-metro-surface-alt flex items-center gap-1 rounded-[2px] cursor-pointer"
                 >
                   {ocrCopied ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
                   <span>{ocrCopied ? 'Copied' : 'Copy'}</span>
@@ -3234,18 +3290,32 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                 <button
                   type="button"
                   onClick={() => {
-                    onAddFocusPin({
-                      kind: 'passage',
-                      label: `OCR p.${getStudyPageInfo(doc, ocrResult.page).label}: ${ocrResult.text.slice(0, 32)}…`,
-                      text: ocrResult.text,
-                      page: ocrResult.page,
-                      tags: ['quiz', 'cards'],
-                    });
+                    onCaptureTextToFront(ocrResult.text, ocrResult.page, []);
                     setOcrResult(null);
                   }}
-                  className="h-6 px-2 text-[11px] border border-metro-accent bg-metro-accent-soft text-metro-accent font-medium cursor-pointer"
+                  className="h-6 px-2 text-[11px] border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer"
                 >
-                  Save as Tagged Selection
+                  Set Front
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onCaptureTextToBack(ocrResult.text, ocrResult.page, []);
+                    setOcrResult(null);
+                  }}
+                  className="h-6 px-2 text-[11px] border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer"
+                >
+                  Set Back
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onQuickClozeFromSelection(ocrResult.text, ocrResult.page, []);
+                    setOcrResult(null);
+                  }}
+                  className="h-6 px-2 text-[11px] border border-metro-accent bg-metro-accent-soft text-metro-accent font-medium rounded-[2px] cursor-pointer"
+                >
+                  Make Cloze
                 </button>
               </div>
             </>
@@ -3296,8 +3366,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
               selectionAiOpen ? 'w-[324px]' : ''
             }`}
           >
-            {/* Row 1: Highlight Swatches + Integrated AI Trigger + Quick Actions */}
-            <div className="flex items-center justify-between border-b border-metro-border">
+            {/* Single Clean Row: Highlight Dots + 1-Tap Front / Back / Cloze + Optional AI */}
+            <div className="flex items-center justify-between">
               <div className="flex items-center">
                 <div
                   data-ui-id="ctx-highlight-colors"
@@ -3307,7 +3377,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                     <button
                       key={sw.color}
                       type="button"
-                      title={`${sw.label} (saves for Recall)`}
+                      title={sw.label}
                       aria-label={sw.label}
                       onClick={() => {
                         onCreateHighlight({
@@ -3315,7 +3385,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                           text: selectionState.text,
                           color: sw.color,
                           rects: selectionState.rects,
-                          tags: ['quiz', 'cards'],
+                          tags: ['cards'],
                         });
                         clearNativeSelection();
                       }}
@@ -3325,51 +3395,91 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                   ))}
                 </div>
 
+                <button
+                  type="button"
+                  data-ui-id="ctx-card-front"
+                  title={
+                    activeDraftHint?.hasBack
+                      ? 'Set as Front and save Front/Back flashcard'
+                      : 'Set selected text as Flashcard Front (keep reading to pick Back)'
+                  }
+                  onClick={() => {
+                    onCaptureTextToFront(
+                      selectionState.text,
+                      selectionState.page,
+                      selectionState.rects
+                    );
+                    clearNativeSelection();
+                  }}
+                  className={`h-7 px-2 text-[11px] font-medium border-r border-metro-border cursor-pointer whitespace-nowrap ${
+                    activeDraftHint?.hasBack
+                      ? 'bg-metro-accent text-metro-accent-ink font-semibold'
+                      : 'text-metro-ink hover:bg-metro-surface-alt'
+                  }`}
+                >
+                  Front
+                </button>
+
+                <button
+                  type="button"
+                  data-ui-id="ctx-card-back"
+                  title={
+                    activeDraftHint?.hasFront
+                      ? 'Set as Back and save Front/Back flashcard'
+                      : 'Set selected text as Flashcard Back'
+                  }
+                  onClick={() => {
+                    onCaptureTextToBack(
+                      selectionState.text,
+                      selectionState.page,
+                      selectionState.rects
+                    );
+                    clearNativeSelection();
+                  }}
+                  className={`h-7 px-2 text-[11px] font-medium border-r border-metro-border cursor-pointer whitespace-nowrap ${
+                    activeDraftHint?.hasFront
+                      ? 'bg-metro-accent text-metro-accent-ink font-semibold'
+                      : 'text-metro-ink hover:bg-metro-surface-alt'
+                  }`}
+                >
+                  Back
+                </button>
+
+                <button
+                  type="button"
+                  data-ui-id="ctx-card-cloze"
+                  title="Create Cloze flashcard hiding this phrase in its sentence"
+                  onClick={() => {
+                    onQuickClozeFromSelection(
+                      selectionState.text,
+                      selectionState.page,
+                      selectionState.rects
+                    );
+                    clearNativeSelection();
+                  }}
+                  className="h-7 px-2 text-[11px] font-semibold text-metro-accent hover:bg-metro-accent-soft border-r border-metro-border cursor-pointer whitespace-nowrap"
+                >
+                  Cloze
+                </button>
+
                 {aiEnabled && (
                   <button
                     type="button"
                     data-ui-id="ctx-explain"
-                    title="Integrated AI Assistant for this Selection"
-                    aria-label="Open Integrated AI for Selection"
+                    title="AI Assistant for this Selection"
+                    aria-label="Open AI for Selection"
                     aria-expanded={selectionAiOpen}
-                    onClick={() => {
-                      if (!selectionAiOpen) {
-                        setSelectionAiOpen(true);
-                      } else {
-                        setSelectionAiOpen(false);
-                      }
-                    }}
+                    onClick={() => setSelectionAiOpen((v) => !v)}
                     className={`h-7 px-2 flex items-center gap-1 text-[11px] font-semibold border-r border-metro-border cursor-pointer ${
                       selectionAiOpen
                         ? 'bg-metro-accent text-metro-accent-ink'
                         : 'text-metro-accent hover:bg-metro-surface-alt'
                     }`}
                   >
-                    <Sparkles className="w-3.5 h-3.5" />
+                    <Sparkles className="w-3 h-3" />
                     <span>AI</span>
                   </button>
                 )}
-
-                <button
-                  type="button"
-                  data-ui-id="ctx-flashcard"
-                  title="Highlight & Create Flashcard in Recall"
-                  aria-label="Highlight and Create Flashcard"
-                  onClick={() => {
-                    onCreateHighlight({
-                      page: selectionState.page,
-                      text: selectionState.text,
-                      color: 'cyan',
-                      rects: selectionState.rects,
-                      tags: ['cards'],
-                    });
-                    onContextFlashcard(selectionState.text, selectionState.page, selectionState.rects);
-                    clearNativeSelection();
-                  }}
-                  className="h-7 w-7 flex items-center justify-center text-metro-ink hover:bg-metro-surface-alt border-r border-metro-border cursor-pointer"
-                >
-                  <Layers className="w-3.5 h-3.5 text-metro-accent" />
-                </button>
               </div>
 
               <button
@@ -3383,38 +3493,13 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
               </button>
             </div>
 
-            {/* Row 2: One-Tap Study Tags Right Next to Selection */}
-            <div className="flex items-center gap-1 px-1.5 py-1 bg-metro-surface">
-              {INLINE_TEXT_TAGS.map((item) => (
-                <button
-                  key={item.tag}
-                  type="button"
-                  data-ui-id={`ctx-tag-${item.tag}`}
-                  title={`Highlight & Tag as ${item.label}`}
-                  onClick={() => {
-                    onCreateHighlight({
-                      page: selectionState.page,
-                      text: selectionState.text,
-                      color: item.color,
-                      rects: selectionState.rects,
-                      tags: [item.tag],
-                    });
-                    clearNativeSelection();
-                  }}
-                  className="h-5 px-1.5 text-[10px] font-mono font-semibold border border-metro-border bg-metro-bg text-metro-ink hover:border-metro-accent hover:bg-metro-accent hover:text-metro-accent-ink rounded-[2px] cursor-pointer whitespace-nowrap"
-                >
-                  +{item.label}
-                </button>
-              ))}
-            </div>
-
             {/* Integrated Inline AI Panel directly inside Selection Tool */}
             {aiEnabled && selectionAiOpen && (
               <div
                 data-ui-id="selection-ai-panel"
                 className="p-2 border-t border-metro-border bg-metro-bg space-y-2"
               >
-                <div className="grid grid-cols-4 gap-1">
+                <div className="grid grid-cols-3 gap-1">
                   <button
                     type="button"
                     disabled={selectionAiBusy}
@@ -3438,14 +3523,6 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                     className="h-6 px-1.5 text-[10px] font-medium border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer disabled:opacity-45"
                   >
                     AI Card
-                  </button>
-                  <button
-                    type="button"
-                    disabled={selectionAiBusy}
-                    onClick={() => runSelectionAiAction('mcq')}
-                    className="h-6 px-1.5 text-[10px] font-medium border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer disabled:opacity-45"
-                  >
-                    AI Quiz
                   </button>
                 </div>
 
@@ -3547,89 +3624,171 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
             <span>Rendering PDF locally with PDF.js...</span>
           </div>
         ) : (
-          <div
-            className={`px-3 flex flex-col items-center ${
-              seamlessActive ? 'py-3 gap-0' : 'py-3 gap-4'
-            }`}
-          >
-            {pageMetrics.map((metric, idx) => {
-              if (readerMode === 'single' && metric.page !== currentPage) {
-                return null;
-              }
-              const isMounted =
-                readerMode === 'single'
-                  ? metric.page === currentPage
-                  : metric.page >= visibleRange.start && metric.page <= visibleRange.end;
+          (() => {
+            // True windowed virtualization: only mount the 1–5 pages inside the viewport window
+            // so even 2,000+ page textbooks keep React & DOM footprint O(1)
+            const totalHeight =
+              readerMode === 'single'
+                ? undefined
+                : (pageMetrics[pageMetrics.length - 1]?.bottom ?? 0) + 12;
 
-              const info = getStudyPageInfo(doc, metric.page);
-              const badgeLabel = info.isFrontMatter ? `FM ${info.label}` : `p. ${info.label}`;
+            const windowMetrics =
+              readerMode === 'single'
+                ? pageMetrics.filter((m) => m.page === currentPage)
+                : pageMetrics.slice(
+                    Math.max(0, visibleRange.start - 1),
+                    Math.min(pageMetrics.length, visibleRange.end)
+                  );
 
-              return (
-                <PdfPageTile
-                  key={`${doc.id}-p-${metric.page}`}
-                  pdfProxy={pdfProxy}
-                  docId={doc.id}
-                  pageNumber={metric.page}
-                  pageBadgeLabel={badgeLabel}
-                  targetWidth={metric.width}
-                  fullHeight={metric.fullHeight}
-                  visibleHeight={metric.visibleHeight}
-                  cropTopPx={metric.cropTopPx}
-                  seamlessCrop={seamlessActive}
-                  isFirstPage={idx === 0}
-                  isLastPage={idx === pageMetrics.length - 1}
-                  isMounted={isMounted}
-                  dragMode={dragMode}
-                  writingMode={writingMode}
-                  inkTool={inkTool}
-                  writingConfig={writingConfig}
-                  highlights={highlightsByPage.get(metric.page) ?? []}
-                  zonePins={zonePinsByPage.get(metric.page) ?? []}
-                  strokes={strokesByPage.get(metric.page) ?? []}
-                  pendingRegionForPage={
-                    pendingRegion && pendingRegion.page === metric.page ? pendingRegion : null
+            const minWidthPx =
+              needsHorizontalScroll && pageMetrics[0] ? pageMetrics[0].width + 24 : undefined;
+
+            return (
+              <div
+                className={
+                  readerMode === 'single'
+                    ? 'px-3 py-3 flex flex-col items-center'
+                    : 'relative w-full'
+                }
+                style={{
+                  height: totalHeight,
+                  minWidth: minWidthPx,
+                }}
+              >
+                {windowMetrics.map((metric) => {
+                  const idx = metric.page - 1;
+                  const info = getStudyPageInfo(doc, metric.page);
+                  const badgeLabel = info.isFrontMatter ? `FM ${info.label}` : `p. ${info.label}`;
+
+                  const tile = (
+                    <PdfPageTile
+                      key={`${doc.id}-p-${metric.page}`}
+                      pdfProxy={pdfProxy}
+                      docId={doc.id}
+                      pageNumber={metric.page}
+                      pageBadgeLabel={badgeLabel}
+                      targetWidth={metric.width}
+                      fullHeight={metric.fullHeight}
+                      visibleHeight={metric.visibleHeight}
+                      cropTopPx={metric.cropTopPx}
+                      seamlessCrop={seamlessActive}
+                      isFirstPage={idx === 0}
+                      isLastPage={idx === pageMetrics.length - 1}
+                      isMounted={true}
+                      dragMode={dragMode}
+                      writingMode={writingMode}
+                      inkTool={inkTool}
+                      writingConfig={writingConfig}
+                      highlights={highlightsByPage.get(metric.page) ?? []}
+                      zonePins={zonePinsByPage.get(metric.page) ?? []}
+                      strokes={strokesByPage.get(metric.page) ?? []}
+                      pendingRegionForPage={
+                        pendingRegion && pendingRegion.page === metric.page ? pendingRegion : null
+                      }
+                      activeFlash={pageJumpRequest}
+                      onToggleHighlightTag={onToggleHighlightTag}
+                      onDeleteHighlight={onDeleteHighlight}
+                      onTogglePinTag={onTogglePinTag}
+                      onRemoveFocusPin={onRemoveFocusPin}
+                      onOpenPinOcclusion={handleOpenPinOcclusion}
+                      onStylusInputEvent={handleStylusInputEvent}
+                      onSaveInkStroke={onSaveInkStroke}
+                      onDeleteInkStroke={onDeleteInkStroke}
+                      onCompleteDragBox={handleCompleteDragBox}
+                    />
+                  );
+
+                  if (readerMode === 'single') {
+                    return tile;
                   }
-                  activeFlash={pageJumpRequest}
-                  onToggleHighlightTag={onToggleHighlightTag}
-                  onDeleteHighlight={onDeleteHighlight}
-                  onTogglePinTag={onTogglePinTag}
-                  onRemoveFocusPin={onRemoveFocusPin}
-                  onOpenPinOcclusion={handleOpenPinOcclusion}
-                  onTogglePendingTag={togglePendingTag}
-                  onUpdatePendingLabel={(label) =>
-                    setPendingRegion((prev) => (prev ? { ...prev, label } : prev))
-                  }
-                  onSavePendingRegion={handleSavePendingRegion}
-                  onCancelPendingRegion={() => setPendingRegion(null)}
-                  onSwitchPendingToOcclusion={() => {
-                    setOccPreviewPeek(false);
-                    setPendingRegion((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            mode: 'occlusion',
-                            selectedTags: Array.from(
-                              new Set([...prev.selectedTags, 'image-occlusion', 'cards'])
-                            ),
-                          }
-                        : prev
-                    );
-                  }}
-                  aiEnabled={aiEnabled}
-                  regionAiBusy={regionAiBusy}
-                  regionAiResponse={regionAiResponse}
-                  regionAiStatus={regionAiStatus}
-                  onRunRegionAi={runRegionAiAction}
-                  onStylusInputEvent={handleStylusInputEvent}
-                  onSaveInkStroke={onSaveInkStroke}
-                  onDeleteInkStroke={onDeleteInkStroke}
-                  onCompleteDragBox={handleCompleteDragBox}
-                />
-              );
-            })}
-          </div>
+
+                  return (
+                    <div
+                      key={`${doc.id}-slot-${metric.page}`}
+                      className="absolute left-0 right-0 flex justify-center px-3"
+                      style={{ top: metric.top }}
+                    >
+                      {tile}
+                    </div>
+                  );
+                })}
+              </div>
+            );
+          })()
         )}
       </div>
+
+      {/* Unobtrusive Bottom-Center Card Draft / Saved Confirmation Bar (zero reading interruption) */}
+      {(activeDraftHint || savedCardToast) && (
+        <div
+          data-ui-id="card-flow-bar"
+          className="absolute bottom-3 left-1/2 -translate-x-1/2 z-40 max-w-[calc(100%-24px)] bg-metro-bg/95 border border-metro-ink rounded-[2px] px-3 py-1.5 shadow-md flex items-center gap-2.5 text-xs"
+        >
+          {activeDraftHint ? (
+            <>
+              <span className="text-metro-ink truncate max-w-[260px] sm:max-w-[360px]">
+                <span className="font-semibold text-metro-accent">
+                  {activeDraftHint.hasFront && !activeDraftHint.hasBack
+                    ? 'Front ready'
+                    : !activeDraftHint.hasFront && activeDraftHint.hasBack
+                    ? 'Back ready'
+                    : 'Card draft'}
+                </span>
+                {' · '}
+                <span className="text-metro-muted">{activeDraftHint.preview}</span>
+              </span>
+              <button
+                type="button"
+                onClick={onOpenDraftEditor}
+                className="h-6 px-2 border border-metro-accent bg-metro-accent-soft text-metro-accent hover:bg-metro-accent hover:text-metro-accent-ink text-[11px] font-semibold rounded-[2px] whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                onClick={onDiscardDraft}
+                aria-label="Discard card draft"
+                className="text-metro-muted hover:text-metro-ink cursor-pointer shrink-0"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </>
+          ) : savedCardToast ? (
+            <>
+              <Check className="w-3.5 h-3.5 text-metro-success shrink-0" />
+              <span className="text-metro-ink whitespace-nowrap">
+                {savedCardToast.label}
+                <span className="text-metro-muted font-mono tabular-nums">
+                  {' '}
+                  · p. {savedCardToast.pageLabel}
+                </span>
+              </span>
+              <button
+                type="button"
+                onClick={() => onEditSavedCard?.(savedCardToast.cardId)}
+                className="text-[11px] font-semibold text-metro-accent hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Edit
+              </button>
+              <button
+                type="button"
+                onClick={() => onUndoSavedCard?.(savedCardToast.cardId)}
+                className="text-[11px] text-metro-muted hover:text-metro-danger whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                Undo
+              </button>
+              <button
+                type="button"
+                onClick={onDismissToast}
+                aria-label="Dismiss notification"
+                className="text-metro-muted hover:text-metro-ink cursor-pointer shrink-0"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </>
+          ) : null}
+        </div>
+      )}
     </main>
   );
 };

@@ -1,4 +1,10 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb';
+import {
+  deletePdfFromOpfs,
+  readPdfFromOpfs,
+  requestPersistentStorage,
+  writePdfToOpfs,
+} from './pdfStorage';
 
 export type AppTheme = 'high-contrast-light' | 'true-black-oled' | 'warm-paper';
 export type ReaderMode = 'continuous' | 'single';
@@ -93,21 +99,39 @@ export interface ConceptGraphData {
 }
 
 export interface LexiconDocument {
-  id: string; // SHA-256 hex digest
+  id: string; // Content fingerprint / SHA-256 hex digest
   title: string;
   fileName: string;
   folder: string;
   pageCount: number;
   pageOffset?: number; // number of front-matter pages before Study Page 1
   studyPageCount?: number; // number of actual study pages excluding front matter
+  indexedPageCount?: number; // how many pages have been text-indexed across the full PDF
+  indexingComplete?: boolean; // true once 100% of pages have been indexed
   sizeBytes: number;
   addedAt: number;
   lastOpenedAt: number;
   lastPage: number;
-  pdfData: ArrayBuffer;
+  /** Legacy inline buffer migrated automatically to disk-backed storage */
+  pdfData?: ArrayBuffer;
   toc: TocItem[];
   pages: PageTextData[];
   concepts: ConceptGraphData;
+}
+
+export interface PdfBlobRecord {
+  id: string;
+  blob: Blob;
+}
+
+export interface PageTextRecord {
+  key: string; // `${docId}:${page}`
+  docId: string;
+  page: number;
+  width: number;
+  height: number;
+  fullText: string;
+  paragraphs: PageParagraph[];
 }
 
 export interface HighlightRecord {
@@ -147,16 +171,20 @@ export interface CornellNoteRecord {
   updatedAt: number;
 }
 
+export type FlashcardType = 'qa' | 'cloze' | 'image' | 'image-occlusion' | 'table';
+
 export interface FlashcardRecord {
   id: string;
   docId: string;
   page: number;
-  type: 'cloze' | 'qa' | 'table' | 'image-occlusion';
+  type: FlashcardType;
   front: string;
   back: string;
   sourceQuote: string;
   bbox?: NormalizedRect;
   imageDataUrl?: string;
+  imageSide?: 'front' | 'back';
+  backImageDataUrl?: string;
   occlusionRects?: NormalizedRect[];
   tags?: StudyTag[];
   // SM-2 Spaced Repetition fields
@@ -249,6 +277,7 @@ export interface AppSettings {
   writing: WritingConfig;
   webllmModel: string;
   aiEnabled: boolean;
+  aiDefaultOffMigrated?: boolean;
   useWebLLM: boolean;
   useTransformersEmbeddings: boolean;
   customMlcModels: CustomMlcModelRecord[];
@@ -279,7 +308,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
     highlighterWidth: 16,
   },
   webllmModel: '',
-  aiEnabled: true,
+  aiEnabled: false,
+  aiDefaultOffMigrated: true,
   useWebLLM: false,
   useTransformersEmbeddings: false,
   customMlcModels: [],
@@ -300,6 +330,15 @@ interface LexiconDB extends DBSchema {
     key: string;
     value: LexiconDocument;
     indexes: { 'by-folder': string; 'by-opened': number };
+  };
+  pdfBlobs: {
+    key: string;
+    value: PdfBlobRecord;
+  };
+  pageTexts: {
+    key: string;
+    value: PageTextRecord;
+    indexes: { 'by-doc': string };
   };
   highlights: {
     key: string;
@@ -345,12 +384,19 @@ let dbPromise: Promise<IDBPDatabase<LexiconDB>> | null = null;
 
 export function getLexiconDB(): Promise<IDBPDatabase<LexiconDB>> {
   if (!dbPromise) {
-    dbPromise = openDB<LexiconDB>('lexicon-local-workspace-v1', 3, {
+    dbPromise = openDB<LexiconDB>('lexicon-local-workspace-v1', 5, {
       upgrade(db) {
         if (!db.objectStoreNames.contains('documents')) {
           const docStore = db.createObjectStore('documents', { keyPath: 'id' });
           docStore.createIndex('by-folder', 'folder');
           docStore.createIndex('by-opened', 'lastOpenedAt');
+        }
+        if (!db.objectStoreNames.contains('pdfBlobs')) {
+          db.createObjectStore('pdfBlobs', { keyPath: 'id' });
+        }
+        if (!db.objectStoreNames.contains('pageTexts')) {
+          const ptStore = db.createObjectStore('pageTexts', { keyPath: 'key' });
+          ptStore.createIndex('by-doc', 'docId');
         }
         if (!db.objectStoreNames.contains('highlights')) {
           const hlStore = db.createObjectStore('highlights', { keyPath: 'id' });
@@ -401,7 +447,10 @@ export function getStudyPageInfo(
   }
   const offset = doc.pageOffset ?? 0;
   const totalStudyPages = doc.studyPageCount ?? Math.max(1, doc.pageCount - offset);
-  const pageData = doc.pages.find((p) => p.page === pdfPage);
+  // O(1) indexed access (falls back to find only if pages array is sparse)
+  const direct = doc.pages[pdfPage - 1];
+  const pageData =
+    direct && direct.page === pdfPage ? direct : doc.pages.find((p) => p.page === pdfPage);
   if (pageData?.isFrontMatter) {
     const roman = ['i', 'ii', 'iii', 'iv', 'v', 'vi', 'vii', 'viii', 'ix', 'x', 'xi', 'xii'];
     return {
@@ -421,9 +470,14 @@ export function getStudyPageInfo(
 }
 
 export function resolveStudyPageToPdfPage(doc: LexiconDocument, studyPageNum: number): number {
+  const offset = doc.pageOffset ?? 0;
+  const guessIdx = studyPageNum + offset - 1;
+  const direct = doc.pages[guessIdx];
+  if (direct && !direct.isFrontMatter && direct.studyPageNumber === studyPageNum) {
+    return direct.page;
+  }
   const match = doc.pages.find((p) => !p.isFrontMatter && p.studyPageNumber === studyPageNum);
   if (match) return match.page;
-  const offset = doc.pageOffset ?? 0;
   return Math.max(1, Math.min(doc.pageCount, studyPageNum + offset));
 }
 
@@ -434,6 +488,50 @@ export async function computeSha256(buffer: ArrayBuffer): Promise<string> {
   const hashBuffer = await crypto.subtle.digest('SHA-256', buffer);
   const hashArray = Array.from(new Uint8Array(hashBuffer));
   return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Memory-safe content fingerprint for arbitrarily large PDF files (100 MB - 1 GB+).
+ * Never reads the entire file into JS RAM for files larger than 16 MB; hashes
+ * exact byte length + head, middle, and tail 1 MB slices instead.
+ */
+export async function computeFileFingerprint(source: Blob | ArrayBuffer): Promise<string> {
+  const CHUNK_LIMIT = 16 * 1024 * 1024; // 16 MB
+  if (source instanceof ArrayBuffer) {
+    if (source.byteLength <= CHUNK_LIMIT) {
+      return computeSha256(source);
+    }
+    return computeFileFingerprint(new Blob([source], { type: 'application/pdf' }));
+  }
+
+  if (source.size <= CHUNK_LIMIT) {
+    const buf = await source.arrayBuffer();
+    return computeSha256(buf);
+  }
+
+  const sampleSize = 1024 * 1024; // 1 MB per sample
+  const midStart = Math.max(0, Math.floor(source.size / 2 - sampleSize / 2));
+  const tailStart = Math.max(0, source.size - sampleSize);
+  const [headBuf, midBuf, tailBuf] = await Promise.all([
+    source.slice(0, sampleSize).arrayBuffer(),
+    source.slice(midStart, midStart + sampleSize).arrayBuffer(),
+    source.slice(tailStart, source.size).arrayBuffer(),
+  ]);
+
+  const sizeHeader = new TextEncoder().encode(`lexicon-blob-v1:${source.size}:`);
+  const combined = new Uint8Array(
+    sizeHeader.byteLength + headBuf.byteLength + midBuf.byteLength + tailBuf.byteLength
+  );
+  let offset = 0;
+  combined.set(sizeHeader, offset);
+  offset += sizeHeader.byteLength;
+  combined.set(new Uint8Array(headBuf), offset);
+  offset += headBuf.byteLength;
+  combined.set(new Uint8Array(midBuf), offset);
+  offset += midBuf.byteLength;
+  combined.set(new Uint8Array(tailBuf), offset);
+
+  return computeSha256(combined.buffer);
 }
 
 /**
@@ -490,22 +588,164 @@ export function formatIntervalLabel(
   return `${months}mo`;
 }
 
-// CRUD helpers
+// CRUD helpers (binary PDF blobs are stored separately from lightweight document metadata)
 export async function getAllDocuments(): Promise<LexiconDocument[]> {
   const db = await getLexiconDB();
   const docs = await db.getAll('documents');
-  return docs.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
+  const cleanDocs: LexiconDocument[] = [];
+
+  for (const doc of docs) {
+    if (doc.pdfData) {
+      // One-time transparent migration from inline ArrayBuffer to disk-backed Blob store
+      const existingBlob = await db.get('pdfBlobs', doc.id);
+      if (!existingBlob) {
+        await db.put('pdfBlobs', {
+          id: doc.id,
+          blob: new Blob([doc.pdfData], { type: 'application/pdf' }),
+        });
+      }
+      const { pdfData: _legacyBuffer, ...lightDoc } = doc;
+      await db.put('documents', lightDoc);
+      cleanDocs.push(lightDoc);
+    } else {
+      cleanDocs.push(doc);
+    }
+  }
+
+  return cleanDocs.sort((a, b) => b.lastOpenedAt - a.lastOpenedAt);
+}
+
+export async function savePdfBlob(docId: string, source: Blob | ArrayBuffer): Promise<void> {
+  const blob =
+    source instanceof Blob ? source : new Blob([source], { type: 'application/pdf' });
+  requestPersistentStorage().catch(() => {});
+
+  // Prefer OPFS for disk-backed streaming storage (avoids IndexedDB blob transaction spikes on 100 MB+ files)
+  const storedInOpfs = await writePdfToOpfs(docId, blob);
+  if (storedInOpfs) {
+    const db = await getLexiconDB();
+    await db.delete('pdfBlobs', docId).catch(() => {});
+    return;
+  }
+
+  // Fallback to IndexedDB Blob store (e.g. restricted/private browser sessions)
+  const db = await getLexiconDB();
+  await db.put('pdfBlobs', { id: docId, blob });
+}
+
+export async function getPdfBlob(docId: string): Promise<Blob | null> {
+  // 1. Fast path: zero-copy OPFS File handle
+  const opfsFile = await readPdfFromOpfs(docId);
+  if (opfsFile) return opfsFile;
+
+  // 2. IndexedDB Blob store fallback
+  const db = await getLexiconDB();
+  const rec = await db.get('pdfBlobs', docId);
+  if (rec?.blob) return rec.blob;
+
+  // 3. Legacy inline pdfData migration fallback
+  const doc = await db.get('documents', docId);
+  if (doc?.pdfData) {
+    const blob = new Blob([doc.pdfData], { type: 'application/pdf' });
+    await savePdfBlob(docId, blob);
+    const { pdfData: _legacyBuffer, ...lightDoc } = doc;
+    await db.put('documents', lightDoc);
+    return blob;
+  }
+  return null;
+}
+
+export async function savePageTextBatch(docId: string, pages: PageTextData[]): Promise<void> {
+  if (pages.length === 0) return;
+  const db = await getLexiconDB();
+  const tx = db.transaction('pageTexts', 'readwrite');
+  for (const p of pages) {
+    await tx.store.put({
+      key: `${docId}:${p.page}`,
+      docId,
+      page: p.page,
+      width: p.width,
+      height: p.height,
+      fullText: p.fullText,
+      paragraphs: p.paragraphs,
+    });
+  }
+  await tx.done;
+}
+
+export async function getPageText(docId: string, page: number): Promise<PageTextRecord | null> {
+  const db = await getLexiconDB();
+  return (await db.get('pageTexts', `${docId}:${page}`)) ?? null;
+}
+
+export async function getIndexedPageNumbers(docId: string): Promise<Set<number>> {
+  const db = await getLexiconDB();
+  const set = new Set<number>();
+  const tx = db.transaction('pageTexts', 'readonly');
+  const index = tx.store.index('by-doc');
+  let cursor = await index.openKeyCursor(docId);
+  while (cursor) {
+    const keyStr = String(cursor.primaryKey);
+    const sep = keyStr.lastIndexOf(':');
+    if (sep >= 0) {
+      const pNum = parseInt(keyStr.slice(sep + 1), 10);
+      if (!Number.isNaN(pNum)) set.add(pNum);
+    }
+    cursor = await cursor.continue();
+  }
+  return set;
 }
 
 export async function saveDocument(doc: LexiconDocument): Promise<void> {
   const db = await getLexiconDB();
+  if (doc.pdfData) {
+    await savePdfBlob(doc.id, doc.pdfData);
+    const { pdfData: _stripped, ...lightDoc } = doc;
+    await db.put('documents', lightDoc);
+    return;
+  }
   await db.put('documents', doc);
+}
+
+export async function updateDocumentMeta(
+  docId: string,
+  patch: Partial<
+    Pick<
+      LexiconDocument,
+      | 'lastPage'
+      | 'lastOpenedAt'
+      | 'toc'
+      | 'title'
+      | 'concepts'
+      | 'indexedPageCount'
+      | 'indexingComplete'
+      | 'pages'
+    >
+  >
+): Promise<void> {
+  const db = await getLexiconDB();
+  const existing = await db.get('documents', docId);
+  if (!existing) return;
+  await db.put('documents', { ...existing, ...patch });
 }
 
 export async function deleteDocument(docId: string): Promise<void> {
   const db = await getLexiconDB();
   await db.delete('documents', docId);
+  await db.delete('pdfBlobs', docId);
+  await deletePdfFromOpfs(docId);
   await db.delete('cornellNotes', docId);
+
+  // Clean up all per-page text records for this document via cursor
+  const ptTx = db.transaction('pageTexts', 'readwrite');
+  const ptIndex = ptTx.store.index('by-doc');
+  let ptCursor = await ptIndex.openCursor(docId);
+  while (ptCursor) {
+    await ptCursor.delete();
+    ptCursor = await ptCursor.continue();
+  }
+  await ptTx.done;
+
   const hls = await db.getAllFromIndex('highlights', 'by-doc', docId);
   for (const h of hls) await db.delete('highlights', h.id);
   const pins = await db.getAllFromIndex('focusPins', 'by-doc', docId);
@@ -647,19 +887,26 @@ export async function clearChatMessages(scopeKey: string): Promise<void> {
 export async function loadSettings(): Promise<AppSettings> {
   const db = await getLexiconDB();
   const saved = await db.get('settings', 'global');
-  return saved
-    ? {
-        ...DEFAULT_SETTINGS,
-        ...saved,
-        pageCrop: { ...DEFAULT_SETTINGS.pageCrop, ...(saved.pageCrop ?? {}) },
-        writing: { ...DEFAULT_SETTINGS.writing, ...(saved.writing ?? {}) },
-        customMlcModels: Array.isArray(saved.customMlcModels) ? saved.customMlcModels : [],
-        cloudByok: { ...DEFAULT_SETTINGS.cloudByok, ...saved.cloudByok },
-      }
-    : DEFAULT_SETTINGS;
+  if (!saved) return DEFAULT_SETTINGS;
+
+  const needsAiDefaultMigration = !saved.aiDefaultOffMigrated;
+  const merged: AppSettings = {
+    ...DEFAULT_SETTINGS,
+    ...saved,
+    aiEnabled: needsAiDefaultMigration ? false : Boolean(saved.aiEnabled),
+    aiDefaultOffMigrated: true,
+    pageCrop: { ...DEFAULT_SETTINGS.pageCrop, ...(saved.pageCrop ?? {}) },
+    writing: { ...DEFAULT_SETTINGS.writing, ...(saved.writing ?? {}) },
+    customMlcModels: Array.isArray(saved.customMlcModels) ? saved.customMlcModels : [],
+    cloudByok: { ...DEFAULT_SETTINGS.cloudByok, ...saved.cloudByok },
+  };
+  if (needsAiDefaultMigration) {
+    await db.put('settings', merged).catch(() => {});
+  }
+  return merged;
 }
 
 export async function saveSettings(settings: AppSettings): Promise<void> {
   const db = await getLexiconDB();
-  await db.put('settings', settings);
+  await db.put('settings', { ...settings, aiDefaultOffMigrated: true });
 }

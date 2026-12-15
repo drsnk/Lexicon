@@ -94,7 +94,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
                 <p className="text-[11px] text-metro-muted">
                   {aiEnabled
-                    ? 'AI tools are visible in the selection bar, Recall panel, and top toolbar.'
+                    ? 'AI tools are visible in the selection bar, Flashcards panel, and top toolbar.'
                     : 'All AI buttons and panels are hidden across the workspace.'}
                 </p>
               </div>

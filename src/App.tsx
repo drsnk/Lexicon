@@ -8,13 +8,13 @@ import {
   deleteFocusPin,
   deleteHighlight,
   deleteInkStroke,
-  deleteMCQ,
   getAllDocuments,
   getFlashcardsByDoc,
   getFocusPinsByDoc,
   getHighlightsByDoc,
   getInkStrokesByDoc,
-  getMCQsByDoc,
+  getPageText,
+  getPdfBlob,
   getStudyPageInfo,
   loadSettings,
   saveDocument,
@@ -22,9 +22,9 @@ import {
   saveFocusPin,
   saveHighlight,
   saveInkStroke,
-  saveMCQ,
+  savePdfBlob,
   saveSettings,
-  STUDY_TAG_LABELS,
+  updateDocumentMeta,
   type AppSettings,
   type AppTheme,
   type CitationRef,
@@ -36,7 +36,6 @@ import {
   type HighlightRecord,
   type InkStrokeRecord,
   type LexiconDocument,
-  type MCQQuestion,
   type NormalizedRect,
   type PageCropConfig,
   type ReaderMode,
@@ -48,14 +47,24 @@ import {
 import {
   alignOutlineAndStudyPages,
   buildConceptGraphFromDocs,
+  extractPageTextFromProxy,
+  indexDocumentFullBackground,
+  openPdfLoadingTask,
   parsePdfDocument,
   parseTocOrIndexFromPage,
 } from './utils/pdfProcessor';
+import {
+  buildSmartClozeFromSelection,
+  createEmptyDraft,
+  extractClozeAnswers,
+  type ComposerCardType,
+  type FlashcardDraft,
+} from './utils/flashcardUtils';
 import { generateSamplePdfs } from './utils/samplePdfs';
 import { getAIProvider, getAllAvailableLocalModels, type WebLLMProgress } from './ai/AIProvider';
 import type { RagSearchHit } from './workers/rag.worker';
 import { TopUtilityBar } from './components/TopUtilityBar';
-import { LeftSidebar, type DeckTagScope } from './components/LeftSidebar';
+import { LeftSidebar, type FlashcardPanelTab } from './components/LeftSidebar';
 import { CenterCanvas, type PageJumpRequest } from './components/CenterCanvas';
 import { RightCompanion, type CompanionTab } from './components/RightCompanion';
 import { LibraryDrawer } from './components/LibraryDrawer';
@@ -74,17 +83,19 @@ export default function App() {
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
 
-  // Panes & Resizable Splitters (Left = Recall Only, Right = Optional Outline/Marks/Concepts Drawer)
+  // Panes & Resizable Splitters (Left = Flashcards Review & Create, Right = Optional Outline/Marks/Concepts Drawer)
   const [leftPaneOpen, setLeftPaneOpen] = useState(true);
   const [rightPaneOpen, setRightPaneOpen] = useState(false);
-  const [leftWidth, setLeftWidth] = useState(328);
+  const [leftWidth, setLeftWidth] = useState(336);
   const [rightWidth, setRightWidth] = useState(340);
   const [companionTab, setCompanionTab] = useState<CompanionTab>('toc');
-  const [deckSubMode, setDeckSubMode] = useState<'srs' | 'mcq'>('srs');
+  const [flashcardTab, setFlashcardTab] = useState<FlashcardPanelTab>('review');
 
   // Modals & Drawers
   const [libraryOpen, setLibraryOpen] = useState(false);
   const [importingPdf, setImportingPdf] = useState(false);
+  const [importStatus, setImportStatus] = useState<string | null>(null);
+  const [importError, setImportError] = useState<string | null>(null);
   const [aiModalOpen, setAiModalOpen] = useState(false);
   const [aiModalTab, setAiModalTab] = useState<'local' | 'guide' | 'cloud'>('local');
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -95,14 +106,18 @@ export default function App() {
   const [focusPins, setFocusPins] = useState<FocusPinRecord[]>([]);
   const [inkStrokes, setInkStrokes] = useState<InkStrokeRecord[]>([]);
   const [deckNotice, setDeckNotice] = useState<string | null>(null);
-  const [requestedDragTool, setRequestedDragTool] = useState<
-    'none' | 'select-region' | 'image-occlusion' | 'ocr'
-  >('none');
+  const [requestedDragTool, setRequestedDragTool] = useState<'none' | 'snip-card' | 'ocr'>('none');
+  const [requestedSnipMode, setRequestedSnipMode] = useState<'image' | 'occlusion'>('image');
 
   const [flashcards, setFlashcards] = useState<FlashcardRecord[]>([]);
-  const [mcqs, setMcqs] = useState<MCQQuestion[]>([]);
+  const [cardDraft, setCardDraft] = useState<FlashcardDraft>(() => createEmptyDraft(1, 'qa'));
+  const [savedCardToast, setSavedCardToast] = useState<{
+    cardId: string;
+    label: string;
+    pageLabel: string;
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
   const [generatingDeck, setGeneratingDeck] = useState(false);
-  const [explainingMcqId, setExplainingMcqId] = useState<string | null>(null);
 
   // Guaranteed page jump + optional 2px bounding-box citation flash
   const [pageJumpRequest, setPageJumpRequest] = useState<PageJumpRequest | null>(null);
@@ -154,11 +169,13 @@ export default function App() {
     const samples = await generateSamplePdfs();
     const parsedDocs: LexiconDocument[] = [];
     for (const s of samples) {
-      const parsed = await parsePdfDocument(s.buffer, {
+      const blob = new Blob([s.buffer], { type: 'application/pdf' });
+      const parsed = await parsePdfDocument(blob, {
         fileName: s.fileName,
         title: s.title,
         folder: s.folder,
       });
+      await savePdfBlob(parsed.id, blob);
       await saveDocument(parsed);
       parsedDocs.push(parsed);
     }
@@ -301,7 +318,9 @@ export default function App() {
             });
           }
         }
-        await syncRagIndex(docs);
+        if (savedSettings.aiEnabled) {
+          syncRagIndex(docs).catch(() => {});
+        }
       } catch (err) {
         console.error('Lexicon boot error:', err);
       } finally {
@@ -319,30 +338,76 @@ export default function App() {
     if (window.innerWidth < 768) setRightPaneOpen(false);
   }, []);
 
-  // Load per-document highlights, focusPins, inkStrokes, flashcards, and MCQs
+  // Load per-document highlights, focusPins, inkStrokes, and flashcards
   useEffect(() => {
     if (!activeDocId) return;
     let active = true;
     (async () => {
-      const [hls, pins, strokes, fcs, quiz] = await Promise.all([
+      const [hls, pins, strokes, fcs] = await Promise.all([
         getHighlightsByDoc(activeDocId),
         getFocusPinsByDoc(activeDocId),
         getInkStrokesByDoc(activeDocId),
         getFlashcardsByDoc(activeDocId),
-        getMCQsByDoc(activeDocId),
       ]);
       if (!active) return;
       setHighlights(hls);
       setFocusPins(pins);
       setInkStrokes(strokes);
       setFlashcards(fcs);
-      setMcqs(quiz);
       setDeckNotice(null);
+      setCardDraft(createEmptyDraft(1, 'qa'));
     })();
     return () => {
       active = false;
     };
   }, [activeDocId]);
+
+  // Automatic resumable whole-document background indexer for large PDFs (> 60 pages):
+  // Streams every remaining page during idle slices so Concepts, dimensions, and per-page
+  // text cover 100% of a 1,000+ page textbook with zero UI lag or memory spikes.
+  const activeDocNeedsIndexing = Boolean(
+    activeDoc && activeDoc.pageCount > 60 && activeDoc.indexingComplete === false
+  );
+  useEffect(() => {
+    if (!activeDoc || !activeDocNeedsIndexing) return;
+    const controller = new AbortController();
+    const docSnapshot = activeDoc;
+
+    (async () => {
+      try {
+        const blob = await getPdfBlob(docSnapshot.id);
+        if (!blob || controller.signal.aborted) return;
+        await indexDocumentFullBackground({
+          doc: docSnapshot,
+          blob,
+          signal: controller.signal,
+          onProgress: (update) => {
+            if (controller.signal.aborted) return;
+            setDocuments((prev) =>
+              prev.map((d) => {
+                if (d.id !== docSnapshot.id) return d;
+                return {
+                  ...d,
+                  indexedPageCount: update.indexedPageCount,
+                  indexingComplete: update.indexingComplete,
+                  concepts: update.concepts ?? d.concepts,
+                  pages: update.updatedPages ?? d.pages,
+                };
+              })
+            );
+          },
+        });
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          console.error('Background whole-document indexing error:', err);
+        }
+      }
+    })();
+
+    return () => {
+      controller.abort();
+    };
+  }, [activeDoc?.id, activeDocNeedsIndexing]);
 
   const lastPageSaveTimerRef = useRef<number | null>(null);
   useEffect(() => {
@@ -350,7 +415,21 @@ export default function App() {
       if (lastPageSaveTimerRef.current !== null) {
         window.clearTimeout(lastPageSaveTimerRef.current);
       }
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
     };
+  }, []);
+
+  const showSavedToast = useCallback((cardId: string, label: string, pageLabel: string) => {
+    setSavedCardToast({ cardId, label, pageLabel });
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    toastTimerRef.current = window.setTimeout(() => {
+      setSavedCardToast(null);
+      toastTimerRef.current = null;
+    }, 4500);
   }, []);
 
   const handlePassivePageChange = useCallback(
@@ -360,12 +439,9 @@ export default function App() {
       if (lastPageSaveTimerRef.current !== null) {
         window.clearTimeout(lastPageSaveTimerRef.current);
       }
-      const docSnapshot = activeDoc;
+      const docId = activeDoc.id;
       lastPageSaveTimerRef.current = window.setTimeout(() => {
-        if (docSnapshot.lastPage !== page) {
-          const updated = { ...docSnapshot, lastPage: page, lastOpenedAt: Date.now() };
-          saveDocument(updated).catch(() => {});
-        }
+        updateDocumentMeta(docId, { lastPage: page, lastOpenedAt: Date.now() }).catch(() => {});
       }, 1200);
     },
     [activeDoc]
@@ -427,8 +503,37 @@ export default function App() {
 
   const handleScanCurrentPageAsToc = async (kind: 'toc-page' | 'index-page') => {
     if (!activeDoc) return;
-    const pageData = activeDoc.pages.find((p) => p.page === currentPage);
+    let pageData =
+      activeDoc.pages[currentPage - 1]?.page === currentPage
+        ? activeDoc.pages[currentPage - 1]
+        : activeDoc.pages.find((p) => p.page === currentPage);
+
+    // Check persisted whole-document `pageTexts` first, then extract on-demand if not indexed yet
+    if (!pageData || pageData.paragraphs.length === 0) {
+      const stored = await getPageText(activeDoc.id, currentPage);
+      if (stored && stored.paragraphs.length > 0) {
+        pageData = {
+          page: stored.page,
+          width: stored.width,
+          height: stored.height,
+          fullText: stored.fullText,
+          paragraphs: stored.paragraphs,
+        };
+      } else {
+        const blob = await getPdfBlob(activeDoc.id);
+        if (blob) {
+          const task = await openPdfLoadingTask(blob);
+          try {
+            const pdf = await task.promise;
+            pageData = await extractPageTextFromProxy(pdf, currentPage);
+          } finally {
+            await task.destroy().catch(() => {});
+          }
+        }
+      }
+    }
     if (!pageData) return;
+
     const parsed = parseTocOrIndexFromPage(pageData, activeDoc.pages, activeDoc.pageCount, kind);
     if (parsed.length === 0) return;
 
@@ -438,7 +543,7 @@ export default function App() {
       ...parsed.filter((p) => !existingKeys.has(`${p.title.toLowerCase()}:${p.page}`)),
     ];
     const updated = { ...activeDoc, toc: merged };
-    await saveDocument(updated);
+    await updateDocumentMeta(updated.id, { toc: merged });
     setDocuments((prev) => prev.map((d) => (d.id === updated.id ? updated : d)));
   };
 
@@ -513,107 +618,95 @@ export default function App() {
   );
 
   /**
-   * STRICT Highlights & Selections Resolver:
-   * Quiz and Cards generation ONLY processes user Highlights and tagged Selections.
-   * Never silently falls back to unhighlighted page or full-PDF prose.
+   * STRICT Highlights & Selections Resolver (used only when AI is turned on):
    */
-  const resolveSelectionHits = useCallback(
-    (preferredTag?: DeckTagScope): { hits: RagSearchHit[]; label: string } => {
-      if (!activeDoc) return { hits: [], label: 'No document' };
+  const resolveSelectionHits = useCallback((): { hits: RagSearchHit[]; label: string } => {
+    if (!activeDoc) return { hits: [], label: 'No document' };
 
-      const activeTag: DeckTagScope = preferredTag ?? 'all';
+    const collected: RagSearchHit[] = [];
+    const seenText = new Set<string>();
+    const labelParts: string[] = [];
 
-      const collected: RagSearchHit[] = [];
-      const seenText = new Set<string>();
-      const labelParts: string[] = [];
+    const pushHit = (hit: RagSearchHit) => {
+      const key = `${hit.page}:${hit.text.slice(0, 60).toLowerCase()}`;
+      if (seenText.has(key)) return;
+      seenText.add(key);
+      collected.push(hit);
+    };
 
-      const pushHit = (hit: RagSearchHit) => {
-        const key = `${hit.page}:${hit.text.slice(0, 60).toLowerCase()}`;
-        if (seenText.has(key)) return;
-        seenText.add(key);
-        collected.push(hit);
-      };
-
-      const matchesTag = (tags?: StudyTag[]) => {
-        if (activeTag === 'all') return true;
-        return (tags ?? []).includes(activeTag);
-      };
-
-      const chosenHighlights = highlights.filter((h) => matchesTag(h.tags));
-      const chosenPins = focusPins.filter((p) => matchesTag(p.tags));
-
-      if (chosenHighlights.length > 0) {
-        labelParts.push(
-          `${chosenHighlights.length} highlight${chosenHighlights.length > 1 ? 's' : ''}`
-        );
-        for (const hl of chosenHighlights) {
-          pushHit({
-            id: `hl-hit-${hl.id}`,
-            docId: activeDoc.id,
-            docTitle: activeDoc.title,
-            folder: activeDoc.folder,
-            page: hl.page,
-            paragraphId: hl.id,
-            text: hl.text,
-            bbox: hl.rects[0] ?? { x: 0.08, y: 0.16, w: 0.84, h: 0.16 },
-            score: 2,
-          });
-        }
+    if (highlights.length > 0) {
+      labelParts.push(`${highlights.length} highlight${highlights.length > 1 ? 's' : ''}`);
+      for (const hl of highlights) {
+        pushHit({
+          id: `hl-hit-${hl.id}`,
+          docId: activeDoc.id,
+          docTitle: activeDoc.title,
+          folder: activeDoc.folder,
+          page: hl.page,
+          paragraphId: hl.id,
+          text: hl.text,
+          bbox: hl.rects[0] ?? { x: 0.08, y: 0.16, w: 0.84, h: 0.16 },
+          score: 2,
+        });
       }
+    }
 
-      if (chosenPins.length > 0) {
-        labelParts.push(
-          `${chosenPins.length} selection${chosenPins.length > 1 ? 's' : ''}`
-        );
-        for (const pin of chosenPins) {
-          const chunks = pin.text.split(/\n{2,}/).filter((c) => c.trim().length > 18);
-          if (chunks.length > 0) {
-            chunks.forEach((chunk, idx) => {
-              pushHit({
-                id: `pin-${pin.id}-${idx}`,
-                docId: activeDoc.id,
-                docTitle: activeDoc.title,
-                folder: activeDoc.folder,
-                page: pin.page,
-                paragraphId: `${pin.id}-${idx}`,
-                text: chunk.trim(),
-                bbox: pin.bbox ?? { x: 0.08, y: 0.16, w: 0.84, h: 0.16 },
-                score: 2,
-              });
-            });
-          } else if (pin.text.trim().length > 0) {
+    if (focusPins.length > 0) {
+      labelParts.push(`${focusPins.length} selection${focusPins.length > 1 ? 's' : ''}`);
+      for (const pin of focusPins) {
+        const chunks = pin.text.split(/\n{2,}/).filter((c) => c.trim().length > 18);
+        if (chunks.length > 0) {
+          chunks.forEach((chunk, idx) => {
             pushHit({
-              id: `pin-${pin.id}`,
+              id: `pin-${pin.id}-${idx}`,
               docId: activeDoc.id,
               docTitle: activeDoc.title,
               folder: activeDoc.folder,
               page: pin.page,
-              paragraphId: pin.id,
-              text: pin.text,
+              paragraphId: `${pin.id}-${idx}`,
+              text: chunk.trim(),
               bbox: pin.bbox ?? { x: 0.08, y: 0.16, w: 0.84, h: 0.16 },
               score: 2,
             });
-          }
+          });
+        } else if (pin.text.trim().length > 0) {
+          pushHit({
+            id: `pin-${pin.id}`,
+            docId: activeDoc.id,
+            docTitle: activeDoc.title,
+            folder: activeDoc.folder,
+            page: pin.page,
+            paragraphId: pin.id,
+            text: pin.text,
+            bbox: pin.bbox ?? { x: 0.08, y: 0.16, w: 0.84, h: 0.16 },
+            score: 2,
+          });
         }
       }
+    }
 
-      return {
-        hits: collected,
-        label: labelParts.join(' + ') || 'No selections',
-      };
-    },
-    [activeDoc, highlights, focusPins]
-  );
+    return {
+      hits: collected,
+      label: labelParts.join(' + ') || 'No selections',
+    };
+  }, [activeDoc, highlights, focusPins]);
 
-  // Import local PDF files
+  // Stream-import local PDF files directly as disk-backed Blobs (supports 100 MB+ & 1,000+ page PDFs)
   const handleImportFiles = async (files: FileList) => {
     setImportingPdf(true);
+    setImportError(null);
+    setImportStatus('Preparing PDF import...');
     try {
       const newlyAdded: LexiconDocument[] = [];
       for (const file of Array.from(files)) {
         if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') continue;
-        const buf = await file.arrayBuffer();
-        const parsed = await parsePdfDocument(buf, { fileName: file.name, folder: 'Library' });
+        const parsed = await parsePdfDocument(
+          file,
+          { fileName: file.name, folder: 'Library' },
+          (msg) => setImportStatus(`${file.name}: ${msg}`)
+        );
+        setImportStatus(`Saving ${file.name} to local storage...`);
+        await savePdfBlob(parsed.id, file);
         await saveDocument(parsed);
         newlyAdded.push(parsed);
       }
@@ -624,10 +717,30 @@ export default function App() {
         setOpenDocIds((prev) => (prev.includes(firstNew.id) ? prev : [...prev, firstNew.id]));
         setActiveDocId(firstNew.id);
         setCurrentPage(firstNew.lastPage || 1);
-        await syncRagIndex(refreshed);
+        setPageJumpRequest({
+          docId: firstNew.id,
+          page: firstNew.lastPage || 1,
+          flash: false,
+          nonce: Date.now() + Math.random(),
+        });
+        if (settings.aiEnabled) {
+          syncRagIndex(refreshed).catch(() => {});
+        }
       }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const isQuota =
+        /quota|storage|disk|space/i.test(msg) ||
+        (err instanceof DOMException && err.name === 'QuotaExceededError');
+      setImportError(
+        isQuota
+          ? 'Browser storage quota exceeded. Remove an older PDF from the Library and try importing again.'
+          : `Failed to import PDF: ${msg}`
+      );
+      console.error('PDF import error:', err);
     } finally {
       setImportingPdf(false);
+      setImportStatus(null);
     }
   };
 
@@ -793,93 +906,236 @@ export default function App() {
 
       if (created.length > 0) {
         setFlashcards((prev) => [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate));
-        setLeftPaneOpen(true);
-        setDeckSubMode('srs');
+        const pLabel = getStudyPageInfo(activeDoc, created[0].page).label;
+        showSavedToast(created[0].id, 'AI Cloze card', pLabel);
       }
       return created.length;
     },
-    [activeDoc, aiProvider]
+    [activeDoc, aiProvider, showSavedToast]
   );
 
-  // Integrated Selection Tool AI -> Generate MCQ directly into Left Recall Panel
-  const handleSelectionAiMakeMcq = useCallback(
-    async (payload: {
-      text: string;
-      page: number;
-      rects: NormalizedRect[];
-    }): Promise<number> => {
-      if (!activeDoc) return 0;
-      const hit: RagSearchHit = {
-        id: `sel-mcq-${Date.now()}`,
-        docId: activeDoc.id,
-        docTitle: activeDoc.title,
-        folder: activeDoc.folder,
-        page: payload.page,
-        paragraphId: `sel-mcq-p-${payload.page}`,
-        text: payload.text,
-        bbox: payload.rects[0] ?? { x: 0.08, y: 0.16, w: 0.84, h: 0.16 },
-        score: 3,
-      };
-      const generated = await aiProvider.generateMCQs({
-        doc: activeDoc,
-        allDocs: documents,
-        page: payload.page,
-        scope: 'page',
-        count: 1,
-        cloudByok: settings.cloudByok,
-        focusHits: [hit],
-        strictSelectionsOnly: true,
-      });
+  // Streamlined, zero-interruption Front / Back text capture:
+  // Tap Front on one passage, keep reading, tap Back on the answer -> auto-saves card!
+  const handleCaptureTextToFront = useCallback(
+    async (text: string, page: number, rects: NormalizedRect[]) => {
+      if (!activeDoc) return;
+      const clean = text.trim();
+      if (!clean) return;
 
-      for (const q of generated) {
-        await saveMCQ(q);
+      const hasStagedBack =
+        !cardDraft.editingCardId &&
+        (cardDraft.back.trim().length > 0 ||
+          (Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'back'));
+
+      if (hasStagedBack) {
+        const isImageBack = Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'back';
+        const now = Date.now();
+        const card: FlashcardRecord = {
+          id: `fc-qa-${now}-${Math.random().toString(36).slice(2, 5)}`,
+          docId: activeDoc.id,
+          page,
+          type: isImageBack ? 'image' : 'qa',
+          front: clean,
+          back: cardDraft.back.trim() || 'See image',
+          sourceQuote: clean,
+          bbox: rects[0] ?? cardDraft.bbox,
+          imageDataUrl: cardDraft.imageDataUrl,
+          imageSide: isImageBack ? 'back' : undefined,
+          tags: ['cards'],
+          interval: 1,
+          repetitions: 0,
+          easeFactor: 2.5,
+          dueDate: now - 1000,
+          lastReviewedAt: null,
+          createdAt: now,
+        };
+        await saveFlashcard(card);
+        setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+        setCardDraft(createEmptyDraft(page, 'qa'));
+        showSavedToast(
+          card.id,
+          isImageBack ? 'Image card' : 'Front/Back card',
+          getStudyPageInfo(activeDoc, page).label
+        );
+        return;
       }
-      if (generated.length > 0) {
-        setMcqs((prev) => [...generated, ...prev]);
-        setLeftPaneOpen(true);
-        setDeckSubMode('mcq');
-      }
-      return generated.length;
+
+      setCardDraft((prev) => ({
+        ...prev,
+        type: prev.type === 'cloze' || prev.type === 'image-occlusion' ? 'qa' : prev.type,
+        front: clean,
+        sourceQuote: prev.sourceQuote || clean,
+        page,
+        bbox: rects[0] ?? prev.bbox,
+      }));
     },
-    [activeDoc, aiProvider, documents, settings.cloudByok]
+    [activeDoc, cardDraft, showSavedToast]
   );
 
-  const handleContextFlashcard = async (text: string, page: number, rects: NormalizedRect[]) => {
-    if (!activeDoc) return;
-    setLeftPaneOpen(true);
-    setDeckSubMode('srs');
+  const handleCaptureTextToBack = useCallback(
+    async (text: string, page: number, rects: NormalizedRect[]) => {
+      if (!activeDoc) return;
+      const clean = text.trim();
+      if (!clean) return;
 
-    const words = text.split(/\s+/);
-    const targetWord =
-      words.find((w) => w.length >= 7 && /^[A-Za-z-]+$/.test(w)) ??
-      words[Math.floor(words.length / 2)] ??
-      text;
-    const clozeFront = text.includes(targetWord)
-      ? text.replace(targetWord, `{{c1::${targetWord}}}`)
-      : `Explain: ${text}`;
+      const hasStagedFront =
+        !cardDraft.editingCardId &&
+        (cardDraft.front.trim().length > 0 ||
+          (Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'front'));
 
-    const card: FlashcardRecord = {
-      id: `fc-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      docId: activeDoc.id,
-      page,
-      type: 'cloze',
-      front: clozeFront,
-      back: targetWord,
-      sourceQuote: text,
-      bbox: rects[0],
-      tags: ['cards'],
-      interval: 1,
-      repetitions: 0,
-      easeFactor: 2.5,
-      dueDate: Date.now() - 1000,
-      lastReviewedAt: null,
-      createdAt: Date.now(),
-    };
-    await saveFlashcard(card);
-    setFlashcards((prev) => [card, ...prev]);
-  };
+      if (hasStagedFront) {
+        const isImageFront = Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'front';
+        const now = Date.now();
+        const targetPage = cardDraft.page || page;
+        const card: FlashcardRecord = {
+          id: `fc-qa-${now}-${Math.random().toString(36).slice(2, 5)}`,
+          docId: activeDoc.id,
+          page: targetPage,
+          type: isImageFront ? 'image' : 'qa',
+          front: cardDraft.front.trim() || 'Identify this figure',
+          back: clean,
+          sourceQuote: cardDraft.sourceQuote || clean,
+          bbox: cardDraft.bbox ?? rects[0],
+          imageDataUrl: cardDraft.imageDataUrl,
+          imageSide: isImageFront ? 'front' : undefined,
+          tags: ['cards'],
+          interval: 1,
+          repetitions: 0,
+          easeFactor: 2.5,
+          dueDate: now - 1000,
+          lastReviewedAt: null,
+          createdAt: now,
+        };
+        await saveFlashcard(card);
+        setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+        setCardDraft(createEmptyDraft(page, 'qa'));
+        showSavedToast(
+          card.id,
+          isImageFront ? 'Image card' : 'Front/Back card',
+          getStudyPageInfo(activeDoc, targetPage).label
+        );
+        return;
+      }
 
-  // Direct Image Occlusion Flashcard Creator -> opens Left Recall Panel
+      setCardDraft((prev) => ({
+        ...prev,
+        type: prev.type === 'cloze' || prev.type === 'image-occlusion' ? 'qa' : prev.type,
+        back: clean,
+        sourceQuote: prev.sourceQuote || clean,
+        page,
+        bbox: prev.bbox ?? rects[0],
+      }));
+    },
+    [activeDoc, cardDraft, showSavedToast]
+  );
+
+  // Instant 1-tap Cloze creation from PDF text selection (auto-expands short phrase into surrounding sentence)
+  const handleQuickClozeFromSelection = useCallback(
+    async (text: string, page: number, rects: NormalizedRect[]) => {
+      if (!activeDoc) return;
+      const clean = text.trim();
+      if (!clean) return;
+
+      let paragraphs =
+        (activeDoc.pages[page - 1]?.page === page
+          ? activeDoc.pages[page - 1]
+          : activeDoc.pages.find((p) => p.page === page)
+        )?.paragraphs ?? [];
+      if (paragraphs.length === 0) {
+        const stored = await getPageText(activeDoc.id, page).catch(() => undefined);
+        if (stored && stored.paragraphs.length > 0) {
+          paragraphs = stored.paragraphs;
+        }
+      }
+
+      const built = buildSmartClozeFromSelection(clean, paragraphs);
+      const now = Date.now();
+      const card: FlashcardRecord = {
+        id: `fc-clz-${now}-${Math.random().toString(36).slice(2, 5)}`,
+        docId: activeDoc.id,
+        page,
+        type: 'cloze',
+        front: built.front,
+        back: built.back,
+        sourceQuote: built.sourceQuote,
+        bbox: rects[0],
+        tags: ['cards'],
+        interval: 1,
+        repetitions: 0,
+        easeFactor: 2.5,
+        dueDate: now - 1000,
+        lastReviewedAt: null,
+        createdAt: now,
+      };
+      await saveFlashcard(card);
+      setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+      showSavedToast(card.id, 'Cloze card', getStudyPageInfo(activeDoc, page).label);
+    },
+    [activeDoc, showSavedToast]
+  );
+
+  // Save Image Flashcard directly from Unified Snip Studio without interrupting reading
+  const handleCreateImageCard = useCallback(
+    async (payload: {
+      page: number;
+      front: string;
+      back: string;
+      sourceQuote: string;
+      bbox: NormalizedRect;
+      imageDataUrl: string;
+      imageSide: 'front' | 'back';
+    }) => {
+      if (!activeDoc) return;
+      const now = Date.now();
+      const card: FlashcardRecord = {
+        id: `fc-img-${now}-${Math.random().toString(36).slice(2, 5)}`,
+        docId: activeDoc.id,
+        page: payload.page,
+        type: 'image',
+        front: payload.front.trim() || (payload.imageSide === 'front' ? 'Identify this figure' : ''),
+        back: payload.back.trim() || (payload.imageSide === 'back' ? 'Visual reference' : ''),
+        sourceQuote: payload.sourceQuote || payload.front || payload.back,
+        bbox: payload.bbox,
+        imageDataUrl: payload.imageDataUrl,
+        imageSide: payload.imageSide,
+        tags: ['cards'],
+        interval: 1,
+        repetitions: 0,
+        easeFactor: 2.5,
+        dueDate: now - 1000,
+        lastReviewedAt: null,
+        createdAt: now,
+      };
+      await saveFlashcard(card);
+      setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+      showSavedToast(card.id, 'Image card', getStudyPageInfo(activeDoc, payload.page).label);
+    },
+    [activeDoc, showSavedToast]
+  );
+
+  // Attach snipped PDF image into active Create draft (Front or Back)
+  const handleAttachSnipToDraft = useCallback(
+    (payload: {
+      side: 'front' | 'back';
+      page: number;
+      bbox: NormalizedRect;
+      imageDataUrl: string;
+      text: string;
+    }) => {
+      setCardDraft((prev) => ({
+        ...prev,
+        type: prev.type === 'image-occlusion' ? 'image-occlusion' : 'image',
+        imageDataUrl: payload.imageDataUrl,
+        imageSide: payload.side,
+        page: payload.page,
+        bbox: payload.bbox,
+        sourceQuote: prev.sourceQuote || payload.text,
+      }));
+    },
+    []
+  );
+
+  // Direct Image Occlusion Flashcard Creator (stays non-intrusive, shows toast with Edit/Undo)
   const handleCreateOcclusionCard = useCallback(
     async (payload: {
       page: number;
@@ -890,12 +1146,13 @@ export default function App() {
       occlusionRects: NormalizedRect[];
     }) => {
       if (!activeDoc) return;
+      const now = Date.now();
       const card: FlashcardRecord = {
-        id: `fc-occ-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        id: `fc-occ-${now}-${Math.random().toString(36).slice(2, 5)}`,
         docId: activeDoc.id,
         page: payload.page,
         type: 'image-occlusion',
-        front: `Recall the ${payload.occlusionRects.length} occluded label${payload.occlusionRects.length > 1 ? 's' : ''} in "${payload.label}"`,
+        front: payload.label.trim() || `Occluded diagram (p. ${getStudyPageInfo(activeDoc, payload.page).label})`,
         back: payload.text || payload.label,
         sourceQuote: payload.text || payload.label,
         bbox: payload.bbox,
@@ -905,166 +1162,145 @@ export default function App() {
         interval: 1,
         repetitions: 0,
         easeFactor: 2.5,
-        dueDate: Date.now() - 1000,
+        dueDate: now - 1000,
         lastReviewedAt: null,
-        createdAt: Date.now(),
+        createdAt: now,
       };
       await saveFlashcard(card);
-      setFlashcards((prev) => [card, ...prev]);
-      setLeftPaneOpen(true);
-      setDeckSubMode('srs');
-      setDeckNotice(`Created Image Occlusion card from p. ${getStudyPageInfo(activeDoc, payload.page).label}.`);
+      setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+      showSavedToast(
+        card.id,
+        `Occlusion card (${payload.occlusionRects.length})`,
+        getStudyPageInfo(activeDoc, payload.page).label
+      );
     },
-    [activeDoc]
+    [activeDoc, showSavedToast]
   );
 
-  // Generate Image Occlusion cards from all occlusion-tagged visual selections
-  const handleGenerateOcclusionCards = async () => {
-    if (!activeDoc) return;
-    const occPins = focusPins.filter(
-      (p) =>
-        Boolean(p.imageDataUrl) &&
-        ((p.tags ?? []).includes('image-occlusion') || p.kind === 'image-occlusion')
-    );
-    if (occPins.length === 0) {
-      setDeckNotice(
-        'No Image Occlusion selections found. Use the Image Occlusion tool in the toolbar to capture and mask a figure or table first.'
-      );
-      return;
-    }
-    const created: FlashcardRecord[] = [];
-    const now = Date.now();
-    for (let i = 0; i < occPins.length; i++) {
-      const pin = occPins[i];
-      const masks =
-        pin.occlusionRects && pin.occlusionRects.length > 0
-          ? pin.occlusionRects
-          : [{ x: 0.25, y: 0.35, w: 0.5, h: 0.22 }];
-      const card: FlashcardRecord = {
-        id: `fc-occ-${now}-${i}-${Math.random().toString(36).slice(2, 5)}`,
-        docId: activeDoc.id,
-        page: pin.page,
-        type: 'image-occlusion',
-        front: `Recall the ${masks.length} occluded area${masks.length > 1 ? 's' : ''}: ${pin.label}`,
-        back: pin.text || pin.label,
-        sourceQuote: pin.text || pin.label,
-        bbox: pin.bbox,
-        imageDataUrl: pin.imageDataUrl,
-        occlusionRects: masks,
-        tags: ['image-occlusion', 'cards'],
-        interval: 1,
-        repetitions: 0,
-        easeFactor: 2.5,
-        dueDate: now - 1000 + i,
-        lastReviewedAt: null,
-        createdAt: now + i,
-      };
-      await saveFlashcard(card);
-      created.push(card);
-    }
-    setFlashcards((prev) => [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate));
-    setDeckNotice(`Generated ${created.length} Image Occlusion card${created.length > 1 ? 's' : ''} from your visual selections.`);
-  };
-
-  // Generate structured Table recall cards strictly from Table-tagged highlights & selections
-  const handleGenerateTableCards = async () => {
-    if (!activeDoc) return;
-    const tableHighlights = highlights.filter((h) => (h.tags ?? []).includes('table'));
-    const tablePins = focusPins.filter(
-      (p) => (p.tags ?? []).includes('table') || p.kind === 'table'
-    );
-    if (tableHighlights.length === 0 && tablePins.length === 0) {
-      setDeckNotice(
-        'No selections tagged as "Table" yet. Highlight or select a table on the PDF and tag it as Table first.'
-      );
-      return;
-    }
-
-    setGeneratingDeck(true);
-    try {
-      const created: FlashcardRecord[] = [];
+  // Save or update card from LeftSidebar Create/Edit composer
+  const handleSaveDraft = useCallback(
+    async (draft: FlashcardDraft) => {
+      if (!activeDoc) return;
       const now = Date.now();
-      let idx = 0;
+      const existing = draft.editingCardId
+        ? flashcards.find((c) => c.id === draft.editingCardId)
+        : undefined;
 
-      for (const pin of tablePins) {
-        const lines = pin.text
-          .split(/\n+/)
-          .map((l) => l.trim())
-          .filter((l) => l.length > 8);
-        const card: FlashcardRecord = {
-          id: `fc-tbl-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-          docId: activeDoc.id,
-          page: pin.page,
-          type: 'table',
-          front: `Table Recall — ${pin.label}\nReconstruct the key entries and relationships from this table.`,
-          back: lines.slice(0, 6).join('\n') || pin.text,
-          sourceQuote: pin.text,
-          bbox: pin.bbox,
-          imageDataUrl: pin.imageDataUrl,
-          tags: ['table', 'cards'],
-          interval: 1,
-          repetitions: 0,
-          easeFactor: 2.5,
-          dueDate: now - 1000 + idx,
-          lastReviewedAt: null,
-          createdAt: now + idx,
-        };
-        await saveFlashcard(card);
-        created.push(card);
-        idx += 1;
+      const resolvedType =
+        draft.type === 'qa' && draft.imageDataUrl ? 'image' : draft.type;
+
+      let front = draft.front.trim();
+      let back = draft.back.trim();
+
+      if (resolvedType === 'cloze') {
+        const answers = extractClozeAnswers(front);
+        if (!back && answers.length > 0) back = answers.join(' · ');
+      } else if (resolvedType === 'image') {
+        if (!front && draft.imageSide === 'front') front = 'Identify this figure';
+        if (!back && draft.imageSide === 'back') back = 'Visual reference';
+      } else if (resolvedType === 'image-occlusion') {
+        if (!front) front = `Occluded diagram (p. ${getStudyPageInfo(activeDoc, draft.page || currentPage).label})`;
       }
 
-      for (const hl of tableHighlights) {
-        const card: FlashcardRecord = {
-          id: `fc-tbl-${now}-${idx}-${Math.random().toString(36).slice(2, 5)}`,
-          docId: activeDoc.id,
-          page: hl.page,
-          type: 'table',
-          front: `Table Data Recall [p. ${getStudyPageInfo(activeDoc, hl.page).label}]:\nSummarize the structured values & rules in this marked table excerpt.`,
-          back: hl.text,
-          sourceQuote: hl.text,
-          bbox: hl.rects[0],
-          tags: ['table', 'cards'],
-          interval: 1,
-          repetitions: 0,
-          easeFactor: 2.5,
-          dueDate: now - 1000 + idx,
-          lastReviewedAt: null,
-          createdAt: now + idx,
-        };
-        await saveFlashcard(card);
-        created.push(card);
-        idx += 1;
+      const card: FlashcardRecord = {
+        id: existing?.id ?? `fc-${resolvedType}-${now}-${Math.random().toString(36).slice(2, 5)}`,
+        docId: activeDoc.id,
+        page: draft.page || currentPage,
+        type: resolvedType,
+        front,
+        back,
+        sourceQuote: draft.sourceQuote || front || back,
+        bbox: draft.bbox,
+        imageDataUrl:
+          resolvedType === 'image' || resolvedType === 'image-occlusion'
+            ? draft.imageDataUrl
+            : undefined,
+        imageSide: resolvedType === 'image' ? draft.imageSide : undefined,
+        occlusionRects: resolvedType === 'image-occlusion' ? draft.occlusionRects : undefined,
+        tags: resolvedType === 'image-occlusion' ? ['image-occlusion', 'cards'] : ['cards'],
+        interval: existing?.interval ?? 1,
+        repetitions: existing?.repetitions ?? 0,
+        easeFactor: existing?.easeFactor ?? 2.5,
+        dueDate: existing?.dueDate ?? now - 1000,
+        lastReviewedAt: existing?.lastReviewedAt ?? null,
+        createdAt: existing?.createdAt ?? now,
+      };
+
+      await saveFlashcard(card);
+      setFlashcards((prev) => {
+        const filtered = prev.filter((c) => c.id !== card.id);
+        return [card, ...filtered].sort((a, b) => a.dueDate - b.dueDate);
+      });
+      setCardDraft(createEmptyDraft(currentPage, draft.type));
+      if (existing) {
+        setFlashcardTab('review');
       }
+      const typeLabel =
+        resolvedType === 'cloze'
+          ? 'Cloze card'
+          : resolvedType === 'image'
+          ? 'Image card'
+          : resolvedType === 'image-occlusion'
+          ? 'Occlusion card'
+          : 'Front/Back card';
+      showSavedToast(
+        card.id,
+        existing ? `Updated ${typeLabel}` : typeLabel,
+        getStudyPageInfo(activeDoc, card.page).label
+      );
+    },
+    [activeDoc, currentPage, flashcards, showSavedToast]
+  );
 
-      setFlashcards((prev) => [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate));
-      setDeckNotice(`Generated ${created.length} Table card${created.length > 1 ? 's' : ''} strictly from your Table-tagged selections.`);
-    } finally {
-      setGeneratingDeck(false);
-    }
-  };
+  const handleStartEditCard = useCallback((card: FlashcardRecord) => {
+    const composerType: ComposerCardType =
+      card.type === 'cloze'
+        ? 'cloze'
+        : card.type === 'image'
+        ? 'image'
+        : card.type === 'image-occlusion'
+        ? 'image-occlusion'
+        : 'qa';
+    setCardDraft({
+      editingCardId: card.id,
+      type: composerType,
+      front: card.front,
+      back: card.back,
+      sourceQuote: card.sourceQuote,
+      page: card.page,
+      bbox: card.bbox,
+      imageDataUrl: card.imageDataUrl,
+      imageSide: card.imageSide ?? 'front',
+      occlusionRects: card.occlusionRects ?? [],
+    });
+    setLeftPaneOpen(true);
+    setFlashcardTab('create');
+  }, []);
 
-  // STRICT Selection/Highlight-Only Cloze Flashcard Generator
-  const handleGenerateCloze = async (tagFilter: DeckTagScope = 'all') => {
+  const handleEditSavedCard = useCallback(
+    (cardId: string) => {
+      const target = flashcards.find((c) => c.id === cardId);
+      if (target) {
+        setSavedCardToast(null);
+        handleStartEditCard(target);
+      }
+    },
+    [flashcards, handleStartEditCard]
+  );
+
+  const handleRequestPdfSnip = useCallback((mode: 'image' | 'occlusion') => {
+    setRequestedSnipMode(mode);
+    setRequestedDragTool('snip-card');
+  }, []);
+
+  // Optional AI Cloze generator from marked highlights (visible ONLY when aiEnabled is ON)
+  const handleGenerateAiCloze = async () => {
     if (!activeDoc) return;
     setDeckNotice(null);
 
-    if (tagFilter === 'image-occlusion') {
-      await handleGenerateOcclusionCards();
-      return;
-    }
-    if (tagFilter === 'table') {
-      await handleGenerateTableCards();
-      return;
-    }
-
-    const { hits } = resolveSelectionHits(tagFilter);
+    const { hits } = resolveSelectionHits();
     if (hits.length === 0) {
-      setDeckNotice(
-        tagFilter === 'all'
-          ? 'Highlight text or select a region on the PDF first. AI strictly generates cards from your highlights & selections only.'
-          : `No highlights or selections are tagged "${STUDY_TAG_LABELS[tagFilter]}" yet.`
-      );
+      setDeckNotice('Highlight text or save a region on the PDF first so AI can build cards from your marks.');
       return;
     }
 
@@ -1104,93 +1340,11 @@ export default function App() {
       }
       setFlashcards((prev) => [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate));
       setDeckNotice(
-        `Generated ${created.length} flashcard${created.length === 1 ? '' : 's'} strictly from ${hits.length} marked selection${hits.length === 1 ? '' : 's'}.`
+        `Generated ${created.length} flashcard${created.length === 1 ? '' : 's'} from ${hits.length} marked selection${hits.length === 1 ? '' : 's'}.`
       );
     } finally {
       setGeneratingDeck(false);
     }
-  };
-
-  // STRICT Selection/Highlight-Only MCQ Quiz Generator
-  const handleGenerateMcq = async (tagFilter: DeckTagScope = 'all') => {
-    if (!activeDoc) return;
-    setDeckNotice(null);
-
-    const { hits } = resolveSelectionHits(tagFilter);
-    if (hits.length === 0) {
-      setDeckNotice(
-        tagFilter === 'all'
-          ? 'Highlight text or select a region on the PDF first. AI strictly generates quiz questions from your highlights & selections only.'
-          : `No highlights or selections are tagged "${STUDY_TAG_LABELS[tagFilter]}" yet.`
-      );
-      return;
-    }
-
-    setGeneratingDeck(true);
-    try {
-      const generated = await aiProvider.generateMCQs({
-        doc: activeDoc,
-        allDocs: documents,
-        page: currentPage,
-        scope: 'page',
-        count: Math.min(5, Math.max(1, hits.length)),
-        cloudByok: settings.cloudByok,
-        focusHits: hits,
-        strictSelectionsOnly: true,
-      });
-      for (const q of generated) {
-        await saveMCQ(q);
-      }
-      setMcqs((prev) => [...generated, ...prev]);
-      setDeckNotice(
-        `Generated ${generated.length} MCQ${generated.length === 1 ? '' : 's'} strictly from ${hits.length} marked selection${hits.length === 1 ? '' : 's'}.`
-      );
-    } finally {
-      setGeneratingDeck(false);
-    }
-  };
-
-  const handleSelectMcqOption = async (mcqId: string, optionIndex: number) => {
-    const target = mcqs.find((m) => m.id === mcqId);
-    if (!target) return;
-    const updated: MCQQuestion = {
-      ...target,
-      selectedIndex: optionIndex,
-      wrongExplanation: optionIndex === target.correctIndex ? null : target.wrongExplanation,
-    };
-    setMcqs((prev) => prev.map((m) => (m.id === mcqId ? updated : m)));
-    await saveMCQ(updated);
-  };
-
-  const handleExplainWrongMcq = async (mcq: MCQQuestion, chosenIndex: number) => {
-    setExplainingMcqId(mcq.id);
-    try {
-      const explanation = await aiProvider.explainWrongMCQ({
-        mcq,
-        chosenIndex,
-        cloudByok: settings.cloudByok,
-      });
-      const updated: MCQQuestion = { ...mcq, wrongExplanation: explanation };
-      setMcqs((prev) => prev.map((m) => (m.id === mcq.id ? updated : m)));
-      await saveMCQ(updated);
-    } finally {
-      setExplainingMcqId(null);
-    }
-  };
-
-  const handleResetMcqQuiz = async () => {
-    const resetList = mcqs.map((m) => ({
-      ...m,
-      selectedIndex: null,
-      wrongExplanation: null,
-    }));
-    setMcqs(resetList);
-    for (const m of resetList) await saveMCQ(m);
-  };
-
-  const handleDeleteMcq = async (mcqId: string) => {
-    await deleteMCQ(mcqId);
-    setMcqs((prev) => prev.filter((m) => m.id !== mcqId));
   };
 
   const handleRateFlashcard = async (cardId: string, rating: SrsRating) => {
@@ -1208,10 +1362,18 @@ export default function App() {
     );
   };
 
-  const handleDeleteFlashcard = async (cardId: string) => {
+  const handleDeleteFlashcard = useCallback(async (cardId: string) => {
     await deleteFlashcard(cardId);
     setFlashcards((prev) => prev.filter((c) => c.id !== cardId));
-  };
+  }, []);
+
+  const handleUndoSavedCard = useCallback(
+    async (cardId: string) => {
+      setSavedCardToast(null);
+      await handleDeleteFlashcard(cardId);
+    },
+    [handleDeleteFlashcard]
+  );
 
   // WebLLM load/unload & custom MLC registry handlers
   const handleLoadWebLLM = async (
@@ -1330,9 +1492,27 @@ export default function App() {
     splitterDragRef.current = null;
   };
 
-  const aiEnabled = settings.aiEnabled !== false;
+  const aiEnabled = Boolean(settings.aiEnabled);
   const aiIsCloud = Boolean(settings.cloudByok.enabled && settings.cloudByok.apiKey.trim());
   const aiIsWebLLM = Boolean(loadedWebLLMModel && !aiIsCloud);
+
+  const activeDraftHint = useMemo(() => {
+    if (cardDraft.editingCardId) return null;
+    if (leftPaneOpen && flashcardTab === 'create') return null;
+    const hasFront =
+      cardDraft.front.trim().length > 0 ||
+      (Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'front');
+    const hasBack =
+      cardDraft.back.trim().length > 0 ||
+      (Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'back');
+    const hasImage = Boolean(cardDraft.imageDataUrl);
+    if (!hasFront && !hasBack && !hasImage) return null;
+    const preview =
+      cardDraft.front.trim() ||
+      cardDraft.back.trim() ||
+      (hasImage ? `Snipped image (${cardDraft.imageSide})` : '');
+    return { hasFront, hasBack, hasImage, preview };
+  }, [cardDraft, leftPaneOpen, flashcardTab]);
 
   const aiEngineLabel = useMemo(() => {
     if (aiIsCloud) {
@@ -1406,38 +1586,36 @@ export default function App() {
           data-ui-id="three-pane-grid"
           className="flex-1 min-h-0 flex overflow-hidden relative"
         >
-          {/* PANE 1: LEFT RECALL-ONLY PANEL */}
+          {/* PANE 1: LEFT FLASHCARDS PANEL (REVIEW & CREATE) */}
           {leftPaneOpen && (
             <>
               <LeftSidebar
                 width={leftWidth}
                 doc={activeDoc}
+                currentPage={currentPage}
                 aiEnabled={aiEnabled}
                 highlights={highlights}
                 focusPins={focusPins}
                 flashcards={flashcards}
-                mcqs={mcqs}
                 generatingDeck={generatingDeck}
                 deckNotice={deckNotice}
-                explainingMcqId={explainingMcqId}
-                deckSubMode={deckSubMode}
-                onChangeDeckSubMode={setDeckSubMode}
-                onGenerateCloze={handleGenerateCloze}
-                onGenerateMcq={handleGenerateMcq}
-                onGenerateTableCards={handleGenerateTableCards}
-                onGenerateOcclusionCards={handleGenerateOcclusionCards}
+                activeTab={flashcardTab}
+                draft={cardDraft}
+                onChangeTab={setFlashcardTab}
+                onChangeDraft={setCardDraft}
+                onResetDraft={(type) => setCardDraft(createEmptyDraft(currentPage, type ?? 'qa'))}
+                onSaveDraft={handleSaveDraft}
+                onStartEditCard={handleStartEditCard}
+                onRequestPdfSnip={handleRequestPdfSnip}
+                onGenerateAiCloze={handleGenerateAiCloze}
                 onRateFlashcard={handleRateFlashcard}
                 onDeleteFlashcard={handleDeleteFlashcard}
-                onSelectMcqOption={handleSelectMcqOption}
-                onExplainWrongMcq={handleExplainWrongMcq}
-                onResetMcqQuiz={handleResetMcqQuiz}
-                onDeleteMcq={handleDeleteMcq}
                 onJumpToCitation={handleJumpToCitation}
               />
               <div
                 role="separator"
                 aria-orientation="vertical"
-                aria-label="Resize left recall panel"
+                aria-label="Resize flashcards panel"
                 onPointerDown={startSplitterDrag('left')}
                 onPointerMove={moveSplitterDrag}
                 onPointerUp={endSplitterDrag}
@@ -1463,7 +1641,18 @@ export default function App() {
             inkStrokes={inkStrokes}
             pageJumpRequest={pageJumpRequest}
             requestedDragTool={requestedDragTool}
+            requestedSnipMode={requestedSnipMode}
             onClearRequestedDragTool={() => setRequestedDragTool('none')}
+            activeDraftHint={activeDraftHint}
+            savedCardToast={savedCardToast}
+            onOpenDraftEditor={() => {
+              setLeftPaneOpen(true);
+              setFlashcardTab('create');
+            }}
+            onDiscardDraft={() => setCardDraft(createEmptyDraft(currentPage, 'qa'))}
+            onEditSavedCard={handleEditSavedCard}
+            onUndoSavedCard={handleUndoSavedCard}
+            onDismissToast={() => setSavedCardToast(null)}
             onPageChange={handlePassivePageChange}
             onJumpPage={handleExplicitPageJump}
             onChangeZoom={(zoom) =>
@@ -1489,14 +1678,17 @@ export default function App() {
             onAddFocusPin={handleAddFocusPin}
             onTogglePinTag={handleTogglePinTag}
             onRemoveFocusPin={handleRemoveFocusPin}
+            onCaptureTextToFront={handleCaptureTextToFront}
+            onCaptureTextToBack={handleCaptureTextToBack}
+            onQuickClozeFromSelection={handleQuickClozeFromSelection}
+            onCreateImageCard={handleCreateImageCard}
+            onAttachSnipToDraft={handleAttachSnipToDraft}
             onCreateOcclusionCard={handleCreateOcclusionCard}
             onSaveInkStroke={handleSaveInkStroke}
             onDeleteInkStroke={handleDeleteInkStroke}
             onClearInkPage={handleClearInkPage}
-            onContextFlashcard={handleContextFlashcard}
             onSelectionAiQuery={handleSelectionAiQuery}
             onSelectionAiMakeCard={handleSelectionAiMakeCard}
-            onSelectionAiMakeMcq={handleSelectionAiMakeMcq}
             onSwipeEdgeLeft={() => setLeftPaneOpen(true)}
             onSwipeEdgeRight={() => setRightPaneOpen(true)}
           />
@@ -1542,6 +1734,8 @@ export default function App() {
         documents={documents}
         activeDocId={activeDocId}
         importing={importingPdf}
+        importStatus={importStatus}
+        importError={importError}
         onClose={() => setLibraryOpen(false)}
         onImportFiles={handleImportFiles}
         onOpenDocument={(docId) => {

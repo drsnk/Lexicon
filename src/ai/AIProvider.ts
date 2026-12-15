@@ -604,10 +604,17 @@ export class LexiconAIProvider {
   async indexAllDocuments(
     docs: LexiconDocument[]
   ): Promise<{ indexedCount: number; durationMs: number }> {
+    const MAX_CHUNKS_PER_DOC = 450;
+    const MAX_TOTAL_CHUNKS = 1800;
     const chunks: IndexedChunkInput[] = [];
     for (const doc of docs) {
+      if (chunks.length >= MAX_TOTAL_CHUNKS) break;
+      let docCount = 0;
       for (const page of doc.pages) {
+        if (docCount >= MAX_CHUNKS_PER_DOC || chunks.length >= MAX_TOTAL_CHUNKS) break;
+        if (page.paragraphs.length === 0) continue;
         for (const para of page.paragraphs) {
+          if (docCount >= MAX_CHUNKS_PER_DOC || chunks.length >= MAX_TOTAL_CHUNKS) break;
           if (para.text.trim().length < 18) continue;
           chunks.push({
             id: `${doc.id}:${para.id}`,
@@ -616,9 +623,10 @@ export class LexiconAIProvider {
             folder: doc.folder,
             page: page.page,
             paragraphId: para.id,
-            text: para.text,
+            text: para.text.slice(0, 1200),
             bbox: para.bbox,
           });
+          docCount += 1;
         }
       }
     }

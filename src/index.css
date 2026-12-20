@@ -33,7 +33,6 @@
   --metro-success: #0e7a3e;
   --metro-warn: #a65c00;
   --metro-canvas-desk: #dde2ea;
-  --metro-pdf-filter: none;
 }
 
 [data-theme="true-black-oled"] {
@@ -50,7 +49,6 @@
   --metro-success: #4ade80;
   --metro-warn: #fbbf24;
   --metro-canvas-desk: #07080a;
-  --metro-pdf-filter: invert(0.92) hue-rotate(180deg) contrast(1.06);
 }
 
 [data-theme="warm-paper"] {
@@ -67,7 +65,50 @@
   --metro-success: #166534;
   --metro-warn: #92400e;
   --metro-canvas-desk: #ded4be;
-  --metro-pdf-filter: sepia(0.14) contrast(1.02);
+}
+
+/* Independent PDF Page Themes (paper tint + gentle luminance tuning for eye comfort) */
+:root,
+[data-page-theme="crisp-white"] {
+  --metro-pdf-bg: #ffffff;
+  --metro-pdf-tint: transparent;
+  --metro-pdf-filter: none;
+}
+
+[data-page-theme="soft-ivory"] {
+  --metro-pdf-bg: #faf4e4;
+  --metro-pdf-tint: #faf4e4;
+  --metro-pdf-filter: contrast(0.96) brightness(0.99);
+}
+
+[data-page-theme="warm-sepia"] {
+  --metro-pdf-bg: #eee0c3;
+  --metro-pdf-tint: #eee0c3;
+  --metro-pdf-filter: sepia(0.14) contrast(0.94) brightness(0.97);
+}
+
+[data-page-theme="sage-calm"] {
+  --metro-pdf-bg: #dfe9dc;
+  --metro-pdf-tint: #dfe9dc;
+  --metro-pdf-filter: contrast(0.94) brightness(0.97);
+}
+
+[data-page-theme="dim-slate"] {
+  --metro-pdf-bg: #20242b;
+  --metro-pdf-tint: #dce4ef;
+  --metro-pdf-filter: invert(0.86) hue-rotate(180deg) contrast(0.98) brightness(1.04);
+}
+
+[data-page-theme="warm-night"] {
+  --metro-pdf-bg: #1b1612;
+  --metro-pdf-tint: #ebd2b0;
+  --metro-pdf-filter: invert(0.88) hue-rotate(180deg) contrast(0.96) brightness(1.02);
+}
+
+[data-page-theme="oled-night"] {
+  --metro-pdf-bg: #090a0c;
+  --metro-pdf-tint: #eaedf2;
+  --metro-pdf-filter: invert(0.95) hue-rotate(180deg) contrast(1.03) brightness(0.98);
 }
 
 html,
@@ -156,6 +197,12 @@ body,
 }
 
 /* PDF.js selectable transparent text layer */
+[data-page-surface],
+.pdf-text-layer,
+.pdf-text-layer span {
+  -webkit-touch-callout: none;
+}
+
 .pdf-text-layer {
   position: absolute;
   inset: 0;
@@ -164,6 +211,14 @@ body,
   text-align: initial;
   user-select: text;
   -webkit-user-select: text;
+  -webkit-touch-callout: none;
+}
+
+[data-touch-active="1"] .pdf-text-layer,
+[data-touch-active="1"] .pdf-text-layer span {
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  -webkit-touch-callout: none !important;
 }
 
 .pdf-text-layer span {
@@ -179,10 +234,33 @@ body,
   color: transparent;
 }
 
-[data-theme="true-black-oled"] .pdf-text-layer ::selection {
-  background: rgba(56, 189, 248, 0.35);
+[data-page-theme="dim-slate"] .pdf-text-layer ::selection,
+[data-page-theme="oled-night"] .pdf-text-layer ::selection {
+  background: rgba(56, 189, 248, 0.34);
+}
+
+[data-page-theme="warm-night"] .pdf-text-layer ::selection {
+  background: rgba(235, 194, 130, 0.32);
+}
+
+[data-page-theme="warm-sepia"] .pdf-text-layer ::selection {
+  background: rgba(154, 52, 18, 0.24);
+}
+
+[data-page-theme="sage-calm"] .pdf-text-layer ::selection {
+  background: rgba(22, 101, 52, 0.24);
 }
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+
+.no-scrollbar {
+  -ms-overflow-style: none;
+  scrollbar-width: none;
+}
+

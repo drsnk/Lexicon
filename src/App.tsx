@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   calculateSM2,
   clearInkStrokesOnPage,
@@ -9,6 +9,9 @@ import {
   deleteHighlight,
   deleteInkStroke,
   getAllDocuments,
+  getAllFlashcards,
+  getAllFocusPins,
+  getAllHighlights,
   getFlashcardsByDoc,
   getFocusPinsByDoc,
   getHighlightsByDoc,
@@ -24,9 +27,12 @@ import {
   saveInkStroke,
   savePdfBlob,
   saveSettings,
+  stripLegacyDefaultTags,
+  toggleCustomTag,
   updateDocumentMeta,
   type AppSettings,
   type AppTheme,
+  type PageTheme,
   type CitationRef,
   type CloudByokConfig,
   type CustomMlcModelRecord,
@@ -35,12 +41,15 @@ import {
   type HighlightColor,
   type HighlightRecord,
   type InkStrokeRecord,
+  type KeyboardShortcutsConfig,
   type LexiconDocument,
   type NormalizedRect,
+  type OcclusionMode,
   type PageCropConfig,
   type ReaderMode,
   type SrsRating,
   type StudyTag,
+  type StylusDefaultMode,
   type TocItem,
   type WritingConfig,
 } from './db/schema';
@@ -54,23 +63,57 @@ import {
   parseTocOrIndexFromPage,
 } from './utils/pdfProcessor';
 import {
+  buildOcclusionCards,
   buildSmartClozeFromSelection,
   createEmptyDraft,
   extractClozeAnswers,
+  getCardTargetIndices,
+  isolateOcclusionCard,
+  normalizeOcclusionGroups,
+  splitOcclusionCard,
+  type CaptureMode,
   type ComposerCardType,
   type FlashcardDraft,
 } from './utils/flashcardUtils';
-import { generateSamplePdfs } from './utils/samplePdfs';
+import { isEditableTarget, matchesShortcut } from './utils/shortcuts';
+import { invalidateDocumentSearchCache } from './utils/documentSearch';
 import { getAIProvider, getAllAvailableLocalModels, type WebLLMProgress } from './ai/AIProvider';
 import type { RagSearchHit } from './workers/rag.worker';
 import { TopUtilityBar } from './components/TopUtilityBar';
 import { LeftSidebar, type FlashcardPanelTab } from './components/LeftSidebar';
 import { CenterCanvas, type PageJumpRequest } from './components/CenterCanvas';
 import { RightCompanion, type CompanionTab } from './components/RightCompanion';
-import { LibraryDrawer } from './components/LibraryDrawer';
-import { AIConfigModal } from './components/AIConfigModal';
-import { SettingsModal } from './components/SettingsModal';
-import { ToolsInfoModal } from './components/ToolsInfoModal';
+import { PluginHost, PluginLauncherMenu } from './plugins/PluginHost';
+import {
+  emitPluginEvent,
+  loadEnabledPlugins,
+  loadPinnedPlugins,
+  onPluginEvent,
+  setPluginEnabled,
+  togglePluginPinned,
+} from './plugins/registry';
+import type { PluginHostContext, PluginId } from './plugins/types';
+import { recordMaxPageVisited } from './plugins/bookmarks/storage';
+import { recordCardReview } from './plugins/study-timer/storage';
+
+const LibraryDrawer = React.lazy(() =>
+  import('./components/LibraryDrawer').then((m) => ({ default: m.LibraryDrawer }))
+);
+const AIConfigModal = React.lazy(() =>
+  import('./components/AIConfigModal').then((m) => ({ default: m.AIConfigModal }))
+);
+const SettingsModal = React.lazy(() =>
+  import('./components/SettingsModal').then((m) => ({ default: m.SettingsModal }))
+);
+const ToolsInfoModal = React.lazy(() =>
+  import('./components/ToolsInfoModal').then((m) => ({ default: m.ToolsInfoModal }))
+);
+const StudyModeModal = React.lazy(() =>
+  import('./components/StudyModeModal').then((m) => ({ default: m.StudyModeModal }))
+);
+const SearchModal = React.lazy(() =>
+  import('./components/SearchModal').then((m) => ({ default: m.SearchModal }))
+);
 
 export default function App() {
   const aiProvider = useMemo(() => getAIProvider(), []);
@@ -100,6 +143,18 @@ export default function App() {
   const [aiModalTab, setAiModalTab] = useState<'local' | 'guide' | 'cloud'>('local');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [toolsInfoOpen, setToolsInfoOpen] = useState(false);
+  const [studyModeOpen, setStudyModeOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [enabledPlugins, setEnabledPlugins] = useState<Record<PluginId, boolean>>(() =>
+    loadEnabledPlugins()
+  );
+  const [pinnedPluginIds, setPinnedPluginIds] = useState<PluginId[]>(() =>
+    loadPinnedPlugins()
+  );
+  const [activePluginId, setActivePluginId] = useState<PluginId | null>(null);
+  const [pluginMenuOpen, setPluginMenuOpen] = useState(false);
+  const [timerBadge, setTimerBadge] = useState<string | null>(null);
+  const [allDeckCards, setAllDeckCards] = useState<FlashcardRecord[]>([]);
 
   // Per-document persisted study data
   const [highlights, setHighlights] = useState<HighlightRecord[]>([]);
@@ -107,12 +162,37 @@ export default function App() {
   const [inkStrokes, setInkStrokes] = useState<InkStrokeRecord[]>([]);
   const [deckNotice, setDeckNotice] = useState<string | null>(null);
   const [requestedDragTool, setRequestedDragTool] = useState<'none' | 'snip-card' | 'ocr'>('none');
-  const [requestedSnipMode, setRequestedSnipMode] = useState<'image' | 'occlusion'>('image');
+  const [requestedSnipMode, setRequestedSnipMode] = useState<'image' | 'occlusion' | 'excerpt'>('image');
+  const [shortcutSignal, setShortcutSignal] = useState<{
+    action: 'toggle-annotate' | 'toggle-crop' | 'toggle-dial';
+    nonce: number;
+  } | null>(null);
+  const recordingShortcutRef = useRef(false);
+  const [captureMode, setCaptureMode] = useState<CaptureMode>(() => {
+    try {
+      const saved = window.localStorage.getItem('lexicon-capture-mode');
+      if (
+        saved === 'excerpt' ||
+        saved === 'annotate' ||
+        saved === 'qa' ||
+        saved === 'cloze' ||
+        saved === 'image' ||
+        saved === 'image-occlusion'
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'qa';
+  });
 
   const [flashcards, setFlashcards] = useState<FlashcardRecord[]>([]);
   const [cardDraft, setCardDraft] = useState<FlashcardDraft>(() => createEmptyDraft(1, 'qa'));
   const [savedCardToast, setSavedCardToast] = useState<{
     cardId: string;
+    batchIds?: string[];
+    kind?: 'card' | 'excerpt';
     label: string;
     pageLabel: string;
   } | null>(null);
@@ -143,15 +223,41 @@ export default function App() {
     [openDocIds, documents]
   );
 
-  // Apply high-contrast theme immediately to <html>
+  // Apply app chrome theme and PDF page theme independently to <html>
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', settings.theme);
   }, [settings.theme]);
 
-  const persistSettings = useCallback((next: AppSettings) => {
-    setSettings(next);
+  useEffect(() => {
+    document.documentElement.setAttribute('data-page-theme', settings.pageTheme);
+  }, [settings.pageTheme]);
+
+  const pendingSettingsRef = useRef<AppSettings | null>(null);
+  const settingsSaveTimerRef = useRef<number | null>(null);
+  const activeDocIdRef = useRef<string | null>(null);
+  activeDocIdRef.current = activeDocId;
+
+  const flushPendingSettings = useCallback(() => {
+    if (settingsSaveTimerRef.current !== null) {
+      window.clearTimeout(settingsSaveTimerRef.current);
+      settingsSaveTimerRef.current = null;
+    }
+    const next = pendingSettingsRef.current;
+    if (!next) return;
+    pendingSettingsRef.current = null;
     saveSettings(next).catch(console.error);
   }, []);
+
+  const persistSettings = useCallback((next: AppSettings) => {
+    setSettings(next);
+    pendingSettingsRef.current = next;
+    if (settingsSaveTimerRef.current !== null) {
+      window.clearTimeout(settingsSaveTimerRef.current);
+    }
+    settingsSaveTimerRef.current = window.setTimeout(() => {
+      flushPendingSettings();
+    }, 220);
+  }, [flushPendingSettings]);
 
   const syncRagIndex = useCallback(
     async (docs: LexiconDocument[]) => {
@@ -166,6 +272,7 @@ export default function App() {
   );
 
   const seedDemoCorpus = useCallback(async (): Promise<LexiconDocument[]> => {
+    const { generateSamplePdfs } = await import('./utils/samplePdfs');
     const samples = await generateSamplePdfs();
     const parsedDocs: LexiconDocument[] = [];
     for (const s of samples) {
@@ -187,7 +294,7 @@ export default function App() {
       const p1Para = studyPage1?.paragraphs.find((p) => !p.isHeading);
       const p4Para = studyPage4?.paragraphs.find((p) => !p.isHeading);
 
-      // Seed 2 starter tagged highlights so users can test strict highlight-only quiz/cards right away
+      // Seed 2 starter highlights so users can test selections right away (no default tags)
       if (studyPage1 && p1Para) {
         await saveHighlight({
           id: `seed-hl-1-${primary.id.slice(0, 6)}`,
@@ -197,7 +304,7 @@ export default function App() {
           color: 'yellow',
           rects: [p1Para.bbox],
           note: 'Core definition of Testing Effect',
-          tags: ['quiz', 'cards'],
+          tags: [],
           createdAt: Date.now(),
         });
       }
@@ -210,7 +317,7 @@ export default function App() {
           color: 'cyan',
           rects: [p4Para.bbox],
           note: 'SM-2 scheduling variables',
-          tags: ['quiz', 'cards', 'table'],
+          tags: [],
           createdAt: Date.now() + 1,
         });
       }
@@ -225,7 +332,7 @@ export default function App() {
         back: 'Testing Effect',
         sourceQuote: p1Para?.text ?? '',
         bbox: p1Para?.bbox,
-        tags: ['cards'],
+        tags: [],
         interval: 1,
         repetitions: 0,
         easeFactor: 2.5,
@@ -276,6 +383,15 @@ export default function App() {
               d.pageOffset === undefined ||
               d.studyPageCount === undefined ||
               d.toc.some((t) => t.printedPage === undefined);
+            const hasBodyText = d.pages.some(
+              (p) => !p.isFrontMatter && p.paragraphs.length > 0
+            );
+            const needsConceptUpgrade =
+              d.concepts.nodes.length > 24 ||
+              (hasBodyText &&
+                d.concepts.nodes.length > 0 &&
+                d.concepts.nodes.every((n) => !n.excerpt));
+
             if (needsAlignment) {
               const aligned = alignOutlineAndStudyPages(d.pages, []);
               const fullConcepts = buildConceptGraphFromDocs([
@@ -292,6 +408,17 @@ export default function App() {
               await saveDocument(nextDoc);
               upgraded.push(nextDoc);
               migrated = true;
+            } else if (needsConceptUpgrade) {
+              const fullConcepts = buildConceptGraphFromDocs([
+                { id: d.id, title: d.title, pages: d.pages },
+              ]);
+              const nextDoc: LexiconDocument = {
+                ...d,
+                concepts: fullConcepts,
+              };
+              await saveDocument(nextDoc);
+              upgraded.push(nextDoc);
+              migrated = true;
             } else {
               upgraded.push(d);
             }
@@ -301,12 +428,53 @@ export default function App() {
 
         if (!active) return;
 
+        // One-time migration: strip legacy default system tags from existing IndexedDB records
+        try {
+          if (!window.localStorage.getItem('lexicon-tags-migrated-v1')) {
+            const [allHl, allPins, allFc] = await Promise.all([
+              getAllHighlights(),
+              getAllFocusPins(),
+              getAllFlashcards(),
+            ]);
+            for (const h of allHl) {
+              const prev = h.tags ?? [];
+              const next = stripLegacyDefaultTags(prev);
+              if (next.length !== prev.length) {
+                await saveHighlight({ ...h, tags: next });
+              }
+            }
+            for (const p of allPins) {
+              const prev = p.tags ?? [];
+              const next = stripLegacyDefaultTags(prev);
+              if (next.length !== prev.length) {
+                await saveFocusPin({ ...p, tags: next });
+              }
+            }
+            for (const c of allFc) {
+              const prev = c.tags ?? [];
+              const next = stripLegacyDefaultTags(prev);
+              if (next.length !== prev.length) {
+                await saveFlashcard({ ...c, tags: next });
+              }
+            }
+            window.localStorage.setItem('lexicon-tags-migrated-v1', '1');
+          }
+        } catch {
+          // ignore storage migration errors
+        }
+
+        if (!active) return;
+
         setDocuments(docs);
+        for (const d of docs) {
+          docLastPagesRef.current.set(d.id, d.lastPage || 1);
+        }
         setOpenDocIds(docs.map((d) => d.id));
         if (docs[0]) {
           const firstStudySheet =
             docs[0].pages.find((p) => !p.isFrontMatter)?.page ?? docs[0].lastPage ?? 1;
           const initialPage = docs[0].lastPage || firstStudySheet;
+          docLastPagesRef.current.set(docs[0].id, initialPage);
           setActiveDocId(docs[0].id);
           setCurrentPage(initialPage);
           if (initialPage > 1) {
@@ -338,9 +506,30 @@ export default function App() {
     if (window.innerWidth < 768) setRightPaneOpen(false);
   }, []);
 
+  // Listen to optional live timer badge ticks (zero cost when timer plugin is idle/closed)
+  useEffect(() => {
+    return onPluginEvent('timer-tick', (payload) => {
+      if (!payload || !payload.running) {
+        setTimerBadge(null);
+        return;
+      }
+      const m = Math.floor(payload.remainingSec / 60);
+      const s = payload.remainingSec % 60;
+      setTimerBadge(`${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`);
+    });
+  }, []);
+
   // Load per-document highlights, focusPins, inkStrokes, and flashcards
   useEffect(() => {
-    if (!activeDocId) return;
+    if (!activeDocId) {
+      setHighlights([]);
+      setFocusPins([]);
+      setInkStrokes([]);
+      setFlashcards([]);
+      setDeckNotice(null);
+      setCardDraft(createEmptyDraft(1, 'qa'));
+      return;
+    }
     let active = true;
     (async () => {
       const [hls, pins, strokes, fcs] = await Promise.all([
@@ -412,46 +601,88 @@ export default function App() {
     };
   }, [activeDoc?.id, activeDocNeedsIndexing]);
 
+  const docLastPagesRef = useRef<Map<string, number>>(new Map());
+  const pendingLastPageRef = useRef<{ docId: string; page: number } | null>(null);
   const lastPageSaveTimerRef = useRef<number | null>(null);
+
+  const flushPendingLastPage = useCallback(() => {
+    if (lastPageSaveTimerRef.current !== null) {
+      window.clearTimeout(lastPageSaveTimerRef.current);
+      lastPageSaveTimerRef.current = null;
+    }
+    const pending = pendingLastPageRef.current;
+    if (!pending) return;
+    pendingLastPageRef.current = null;
+    const { docId, page } = pending;
+    docLastPagesRef.current.set(docId, page);
+    setDocuments((prev) => {
+      let changed = false;
+      const next = prev.map((d) => {
+        if (d.id === docId && d.lastPage !== page) {
+          changed = true;
+          return { ...d, lastPage: page };
+        }
+        return d;
+      });
+      return changed ? next : prev;
+    });
+    updateDocumentMeta(docId, { lastPage: page, lastOpenedAt: Date.now() }).catch(() => {});
+  }, []);
+
   useEffect(() => {
     return () => {
-      if (lastPageSaveTimerRef.current !== null) {
-        window.clearTimeout(lastPageSaveTimerRef.current);
-      }
+      flushPendingLastPage();
+      flushPendingSettings();
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
     };
-  }, []);
+  }, [flushPendingLastPage, flushPendingSettings]);
 
-  const showSavedToast = useCallback((cardId: string, label: string, pageLabel: string) => {
-    setSavedCardToast({ cardId, label, pageLabel });
-    if (toastTimerRef.current !== null) {
-      window.clearTimeout(toastTimerRef.current);
-    }
-    toastTimerRef.current = window.setTimeout(() => {
-      setSavedCardToast(null);
-      toastTimerRef.current = null;
-    }, 4500);
-  }, []);
+  const showSavedToast = useCallback(
+    (
+      cardId: string,
+      label: string,
+      pageLabel: string,
+      kind: 'card' | 'excerpt' = 'card',
+      batchIds?: string[]
+    ) => {
+      setSavedCardToast({ cardId, batchIds, kind, label, pageLabel });
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      toastTimerRef.current = window.setTimeout(() => {
+        setSavedCardToast(null);
+        toastTimerRef.current = null;
+      }, 4500);
+    },
+    []
+  );
 
   const handlePassivePageChange = useCallback(
     (page: number) => {
       setCurrentPage((prev) => (prev === page ? prev : page));
-      if (!activeDoc) return;
+      const docId = activeDocIdRef.current;
+      if (!docId) return;
+      docLastPagesRef.current.set(docId, page);
+      recordMaxPageVisited(docId, page);
+      pendingLastPageRef.current = { docId, page };
       if (lastPageSaveTimerRef.current !== null) {
         window.clearTimeout(lastPageSaveTimerRef.current);
       }
-      const docId = activeDoc.id;
       lastPageSaveTimerRef.current = window.setTimeout(() => {
-        updateDocumentMeta(docId, { lastPage: page, lastOpenedAt: Date.now() }).catch(() => {});
-      }, 1200);
+        flushPendingLastPage();
+      }, 900);
     },
-    [activeDoc]
+    [flushPendingLastPage]
   );
 
   const handleJumpToTarget = useCallback(
     (target: { docId: string; page: number; bbox?: NormalizedRect; flash?: boolean }) => {
+      if (activeDocId && activeDocId !== target.docId) {
+        flushPendingLastPage();
+      }
+      docLastPagesRef.current.set(target.docId, target.page);
       if (!openDocIds.includes(target.docId)) {
         setOpenDocIds((prev) => [...prev, target.docId]);
       }
@@ -467,7 +698,7 @@ export default function App() {
         nonce: Date.now() + Math.random(),
       });
     },
-    [activeDocId, openDocIds]
+    [activeDocId, openDocIds, flushPendingLastPage]
   );
 
   const handleExplicitPageJump = useCallback(
@@ -553,6 +784,7 @@ export default function App() {
   // Tagged Selection / Region / Occlusion CRUD
   const handleAddFocusPin = useCallback(
     async (payload: {
+      id?: string;
       kind: FocusPinRecord['kind'];
       label: string;
       text: string;
@@ -561,40 +793,88 @@ export default function App() {
       tags?: StudyTag[];
       imageDataUrl?: string;
       occlusionRects?: NormalizedRect[];
+      occlusionMode?: OcclusionMode;
+      occlusionLabels?: string[];
+      occlusionGroups?: number[];
     }) => {
       if (!activeDoc) return;
+      const pinId = payload.id ?? `fp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const existing = focusPins.find((p) => p.id === pinId);
       const pin: FocusPinRecord = {
-        id: `fp-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        id: pinId,
         docId: activeDoc.id,
         kind: payload.kind,
         label: payload.label,
         text: payload.text,
         page: payload.page,
         bbox: payload.bbox,
-        tags: payload.tags && payload.tags.length > 0 ? payload.tags : ['quiz', 'cards'],
+        tags: payload.tags ?? [],
         imageDataUrl: payload.imageDataUrl,
         occlusionRects: payload.occlusionRects,
+        occlusionMode: payload.occlusionMode,
+        occlusionLabels: payload.occlusionLabels,
+        occlusionGroups: payload.occlusionGroups,
+        createdAt: existing?.createdAt ?? Date.now(),
+      };
+      setFocusPins((prev) => {
+        const idx = prev.findIndex((p) => p.id === pin.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = pin;
+          return next;
+        }
+        return [...prev, pin];
+      });
+      setDeckNotice(null);
+      await saveFocusPin(pin);
+    },
+    [activeDoc, focusPins]
+  );
+
+  const handleRemoveFocusPin = useCallback(async (pinId: string) => {
+    setFocusPins((prev) => prev.filter((p) => p.id !== pinId));
+    setSavedCardToast((prev) => (prev && prev.cardId === pinId ? null : prev));
+    await deleteFocusPin(pinId);
+  }, []);
+
+  const handleCreateExcerpt = useCallback(
+    async (payload: {
+      page: number;
+      text: string;
+      bbox?: NormalizedRect;
+      imageDataUrl?: string;
+      label?: string;
+    }) => {
+      if (!activeDoc) return;
+      const cleanText = payload.text.trim();
+      const pageLabel = getStudyPageInfo(activeDoc, payload.page).label;
+      const defaultLabel = cleanText
+        ? cleanText.replace(/\s+/g, ' ').split(' ').slice(0, 7).join(' ')
+        : `Excerpt (p. ${pageLabel})`;
+      const pin: FocusPinRecord = {
+        id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        docId: activeDoc.id,
+        kind: 'excerpt',
+        label: payload.label?.trim() || defaultLabel,
+        text: cleanText,
+        page: payload.page,
+        bbox: payload.bbox,
+        tags: [],
+        imageDataUrl: payload.imageDataUrl,
         createdAt: Date.now(),
       };
       await saveFocusPin(pin);
       setFocusPins((prev) => [...prev, pin]);
       setDeckNotice(null);
+      showSavedToast(pin.id, 'Excerpt saved', pageLabel, 'excerpt');
     },
-    [activeDoc]
+    [activeDoc, showSavedToast]
   );
-
-  const handleRemoveFocusPin = async (pinId: string) => {
-    await deleteFocusPin(pinId);
-    setFocusPins((prev) => prev.filter((p) => p.id !== pinId));
-  };
 
   const handleTogglePinTag = async (pinId: string, tag: StudyTag) => {
     const existing = focusPins.find((p) => p.id === pinId);
     if (!existing) return;
-    const prevTags = existing.tags ?? [];
-    const nextTags = prevTags.includes(tag)
-      ? prevTags.filter((t) => t !== tag)
-      : [...prevTags, tag];
+    const nextTags = toggleCustomTag(existing.tags, tag);
     const updated: FocusPinRecord = { ...existing, tags: nextTags };
     setFocusPins((prev) => prev.map((p) => (p.id === pinId ? updated : p)));
     await saveFocusPin(updated);
@@ -748,7 +1028,16 @@ export default function App() {
   };
 
   const handleDeleteDocument = async (docId: string) => {
+    docLastPagesRef.current.delete(docId);
+    if (pendingLastPageRef.current?.docId === docId) {
+      pendingLastPageRef.current = null;
+      if (lastPageSaveTimerRef.current !== null) {
+        window.clearTimeout(lastPageSaveTimerRef.current);
+        lastPageSaveTimerRef.current = null;
+      }
+    }
     await deleteDocument(docId);
+    invalidateDocumentSearchCache();
     const refreshed = await getAllDocuments();
     setDocuments(refreshed);
     setOpenDocIds((prev) => prev.filter((id) => id !== docId));
@@ -756,7 +1045,9 @@ export default function App() {
       setActiveDocId(refreshed[0]?.id ?? null);
       setCurrentPage(refreshed[0]?.lastPage ?? 1);
     }
-    await syncRagIndex(refreshed);
+    if (settings.aiEnabled) {
+      await syncRagIndex(refreshed);
+    }
   };
 
   // Highlight CRUD with Study Tags
@@ -766,6 +1057,7 @@ export default function App() {
     color: HighlightColor;
     rects: NormalizedRect[];
     tags?: StudyTag[];
+    note?: string;
   }) => {
     if (!activeDoc) return;
     const hl: HighlightRecord = {
@@ -775,8 +1067,8 @@ export default function App() {
       text: payload.text,
       color: payload.color,
       rects: payload.rects,
-      note: '',
-      tags: payload.tags && payload.tags.length > 0 ? payload.tags : ['quiz', 'cards'],
+      note: payload.note?.trim() ?? '',
+      tags: payload.tags ?? [],
       createdAt: Date.now(),
     };
     await saveHighlight(hl);
@@ -784,10 +1076,10 @@ export default function App() {
     setDeckNotice(null);
   };
 
-  const handleDeleteHighlight = async (id: string) => {
-    await deleteHighlight(id);
+  const handleDeleteHighlight = useCallback(async (id: string) => {
     setHighlights((prev) => prev.filter((h) => h.id !== id));
-  };
+    await deleteHighlight(id);
+  }, []);
 
   const handleUpdateHighlightNote = async (id: string, note: string) => {
     const existing = highlights.find((h) => h.id === id);
@@ -800,10 +1092,7 @@ export default function App() {
   const handleToggleHighlightTag = async (id: string, tag: StudyTag) => {
     const existing = highlights.find((h) => h.id === id);
     if (!existing) return;
-    const prevTags = existing.tags ?? [];
-    const nextTags = prevTags.includes(tag)
-      ? prevTags.filter((t) => t !== tag)
-      : [...prevTags, tag];
+    const nextTags = toggleCustomTag(existing.tags, tag);
     const updated: HighlightRecord = { ...existing, tags: nextTags };
     setHighlights((prev) => prev.map((h) => (h.id === id ? updated : h)));
     await saveHighlight(updated);
@@ -895,7 +1184,7 @@ export default function App() {
           back: it.back,
           sourceQuote: it.sourceQuote || payload.text,
           bbox: payload.rects[0] ?? it.bbox,
-          tags: ['cards'],
+          tags: [],
           interval: 1,
           repetitions: 0,
           easeFactor: 2.5,
@@ -944,7 +1233,7 @@ export default function App() {
           bbox: rects[0] ?? cardDraft.bbox,
           imageDataUrl: cardDraft.imageDataUrl,
           imageSide: isImageBack ? 'back' : undefined,
-          tags: ['cards'],
+          tags: [],
           interval: 1,
           repetitions: 0,
           easeFactor: 2.5,
@@ -1001,7 +1290,7 @@ export default function App() {
           bbox: cardDraft.bbox ?? rects[0],
           imageDataUrl: cardDraft.imageDataUrl,
           imageSide: isImageFront ? 'front' : undefined,
-          tags: ['cards'],
+          tags: [],
           interval: 1,
           repetitions: 0,
           easeFactor: 2.5,
@@ -1062,7 +1351,7 @@ export default function App() {
         back: built.back,
         sourceQuote: built.sourceQuote,
         bbox: rects[0],
-        tags: ['cards'],
+        tags: [],
         interval: 1,
         repetitions: 0,
         easeFactor: 2.5,
@@ -1087,6 +1376,7 @@ export default function App() {
       bbox: NormalizedRect;
       imageDataUrl: string;
       imageSide: 'front' | 'back';
+      tags?: StudyTag[];
     }) => {
       if (!activeDoc) return;
       const now = Date.now();
@@ -1101,7 +1391,7 @@ export default function App() {
         bbox: payload.bbox,
         imageDataUrl: payload.imageDataUrl,
         imageSide: payload.imageSide,
-        tags: ['cards'],
+        tags: payload.tags ?? [],
         interval: 1,
         repetitions: 0,
         easeFactor: 2.5,
@@ -1138,7 +1428,7 @@ export default function App() {
     []
   );
 
-  // Direct Image Occlusion Flashcard Creator (stays non-intrusive, shows toast with Edit/Undo)
+  // Direct Image Occlusion Flashcard Creator (true isolated cards in Hide 1, grouped buckets supported)
   const handleCreateOcclusionCard = useCallback(
     async (payload: {
       page: number;
@@ -1147,34 +1437,49 @@ export default function App() {
       bbox: NormalizedRect;
       imageDataUrl: string;
       occlusionRects: NormalizedRect[];
+      occlusionMode?: OcclusionMode;
+      occlusionLabels?: string[];
+      occlusionGroups?: number[];
+      sourcePinId?: string;
+      tags?: StudyTag[];
     }) => {
-      if (!activeDoc) return;
-      const now = Date.now();
-      const card: FlashcardRecord = {
-        id: `fc-occ-${now}-${Math.random().toString(36).slice(2, 5)}`,
+      if (!activeDoc || payload.occlusionRects.length === 0) return;
+      const mode: OcclusionMode = payload.occlusionMode ?? 'hide-one-guess-one';
+      const studyLabel = getStudyPageInfo(activeDoc, payload.page).label;
+      const title = payload.label.trim() || `Occluded diagram (p. ${studyLabel})`;
+      const generalNote = payload.text.trim();
+
+      const created = buildOcclusionCards({
         docId: activeDoc.id,
         page: payload.page,
-        type: 'image-occlusion',
-        front: payload.label.trim() || `Occluded diagram (p. ${getStudyPageInfo(activeDoc, payload.page).label})`,
-        back: payload.text || payload.label,
-        sourceQuote: payload.text || payload.label,
+        title,
+        generalNote,
+        sourceQuote: generalNote || title,
         bbox: payload.bbox,
         imageDataUrl: payload.imageDataUrl,
-        occlusionRects: payload.occlusionRects,
-        tags: ['image-occlusion', 'cards'],
-        interval: 1,
-        repetitions: 0,
-        easeFactor: 2.5,
-        dueDate: now - 1000,
-        lastReviewedAt: null,
-        createdAt: now,
-      };
-      await saveFlashcard(card);
-      setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+        rects: payload.occlusionRects,
+        labels: payload.occlusionLabels,
+        groups: payload.occlusionGroups,
+        mode,
+        sourcePinId: payload.sourcePinId,
+        tags: payload.tags,
+      });
+
+      for (const c of created) {
+        await saveFlashcard(c);
+      }
+      setFlashcards((prev) => [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+      setAllDeckCards((prev) =>
+        prev.length > 0 ? [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate) : prev
+      );
       showSavedToast(
-        card.id,
-        `Occlusion card (${payload.occlusionRects.length})`,
-        getStudyPageInfo(activeDoc, payload.page).label
+        created[0].id,
+        created.length > 1
+          ? `${created.length} occlusion cards`
+          : `Occlusion card (${created[0].occlusionRects?.length ?? 0} mask${(created[0].occlusionRects?.length ?? 0) === 1 ? '' : 's'})`,
+        studyLabel,
+        'card',
+        created.map((c) => c.id)
       );
     },
     [activeDoc, showSavedToast]
@@ -1186,8 +1491,10 @@ export default function App() {
       if (!activeDoc) return;
       const now = Date.now();
       const existing = draft.editingCardId
-        ? flashcards.find((c) => c.id === draft.editingCardId)
+        ? flashcards.find((c) => c.id === draft.editingCardId) ??
+          allDeckCards.find((c) => c.id === draft.editingCardId)
         : undefined;
+      const targetDocId = existing?.docId ?? activeDoc.id;
 
       const resolvedType =
         draft.type === 'qa' && draft.imageDataUrl ? 'image' : draft.type;
@@ -1205,9 +1512,58 @@ export default function App() {
         if (!front) front = `Occluded diagram (p. ${getStudyPageInfo(activeDoc, draft.page || currentPage).label})`;
       }
 
+      // New occlusion creation uses buildOcclusionCards (isolated Hide 1 + optional grouping)
+      if (!existing && resolvedType === 'image-occlusion' && draft.occlusionRects.length > 0) {
+        const created = buildOcclusionCards({
+          docId: activeDoc.id,
+          page: draft.page || currentPage,
+          title: front,
+          generalNote: back,
+          sourceQuote: draft.sourceQuote || front || back,
+          bbox: draft.bbox,
+          imageDataUrl: draft.imageDataUrl,
+          rects: draft.occlusionRects,
+          labels: draft.occlusionLabels,
+          groups: draft.occlusionGroups,
+          mode: draft.occlusionMode,
+          tags: draft.tags,
+          now,
+        });
+        for (const c of created) {
+          await saveFlashcard(c);
+        }
+        setFlashcards((prev) => [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+        setAllDeckCards((prev) =>
+          prev.length > 0 ? [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate) : prev
+        );
+        setCardDraft(createEmptyDraft(currentPage, draft.type));
+        showSavedToast(
+          created[0].id,
+          created.length > 1 ? `${created.length} occlusion cards` : 'Occlusion card',
+          getStudyPageInfo(activeDoc, created[0].page).label,
+          'card',
+          created.map((c) => c.id)
+        );
+        return;
+      }
+
+      const safeTargets =
+        resolvedType === 'image-occlusion' && draft.occlusionMode !== 'all-at-once'
+          ? (draft.occlusionTargetIndices?.length
+              ? draft.occlusionTargetIndices
+              : draft.occlusionTargetIndex !== undefined
+              ? [draft.occlusionTargetIndex]
+              : draft.occlusionRects.length > 0
+              ? [0]
+              : []
+            ).filter((i) => i >= 0 && i < draft.occlusionRects.length)
+          : [];
+
+      const safeTargetIdx = safeTargets[0];
+
       const card: FlashcardRecord = {
         id: existing?.id ?? `fc-${resolvedType}-${now}-${Math.random().toString(36).slice(2, 5)}`,
-        docId: activeDoc.id,
+        docId: targetDocId,
         page: draft.page || currentPage,
         type: resolvedType,
         front,
@@ -1220,7 +1576,21 @@ export default function App() {
             : undefined,
         imageSide: resolvedType === 'image' ? draft.imageSide : undefined,
         occlusionRects: resolvedType === 'image-occlusion' ? draft.occlusionRects : undefined,
-        tags: resolvedType === 'image-occlusion' ? ['image-occlusion', 'cards'] : ['cards'],
+        occlusionMode: resolvedType === 'image-occlusion' ? draft.occlusionMode : undefined,
+        occlusionTargetIndex: safeTargetIdx,
+        occlusionTargetIndices:
+          resolvedType === 'image-occlusion' && safeTargets.length > 0
+            ? safeTargets
+            : undefined,
+        occlusionLabels:
+          resolvedType === 'image-occlusion' ? draft.occlusionLabels : undefined,
+        occlusionGroups:
+          resolvedType === 'image-occlusion'
+            ? normalizeOcclusionGroups(draft.occlusionRects.length, draft.occlusionGroups)
+            : undefined,
+        occlusionGroupId: existing?.occlusionGroupId,
+        sourcePinId: existing?.sourcePinId,
+        tags: draft.tags ?? [],
         interval: existing?.interval ?? 1,
         repetitions: existing?.repetitions ?? 0,
         easeFactor: existing?.easeFactor ?? 2.5,
@@ -1230,7 +1600,14 @@ export default function App() {
       };
 
       await saveFlashcard(card);
-      setFlashcards((prev) => {
+      if (targetDocId === activeDoc.id) {
+        setFlashcards((prev) => {
+          const filtered = prev.filter((c) => c.id !== card.id);
+          return [card, ...filtered].sort((a, b) => a.dueDate - b.dueDate);
+        });
+      }
+      setAllDeckCards((prev) => {
+        if (prev.length === 0) return prev;
         const filtered = prev.filter((c) => c.id !== card.id);
         return [card, ...filtered].sort((a, b) => a.dueDate - b.dueDate);
       });
@@ -1252,7 +1629,7 @@ export default function App() {
         getStudyPageInfo(activeDoc, card.page).label
       );
     },
-    [activeDoc, currentPage, flashcards, showSavedToast]
+    [activeDoc, allDeckCards, currentPage, flashcards, showSavedToast]
   );
 
   const handleStartEditCard = useCallback((card: FlashcardRecord) => {
@@ -1264,6 +1641,7 @@ export default function App() {
         : card.type === 'image-occlusion'
         ? 'image-occlusion'
         : 'qa';
+    const targets = getCardTargetIndices(card);
     setCardDraft({
       editingCardId: card.id,
       type: composerType,
@@ -1275,6 +1653,16 @@ export default function App() {
       imageDataUrl: card.imageDataUrl,
       imageSide: card.imageSide ?? 'front',
       occlusionRects: card.occlusionRects ?? [],
+      occlusionLabels: card.occlusionLabels ?? [],
+      occlusionGroups: normalizeOcclusionGroups(
+        card.occlusionRects?.length ?? 0,
+        card.occlusionGroups
+      ),
+      occlusionMode:
+        card.occlusionMode ?? (targets.length > 0 ? 'hide-one-guess-one' : 'all-at-once'),
+      occlusionTargetIndex: targets[0],
+      occlusionTargetIndices: targets,
+      tags: card.tags ? [...card.tags] : [],
     });
     setLeftPaneOpen(true);
     setFlashcardTab('create');
@@ -1282,19 +1670,55 @@ export default function App() {
 
   const handleEditSavedCard = useCallback(
     (cardId: string) => {
+      if (savedCardToast?.kind === 'excerpt' && savedCardToast.cardId === cardId) {
+        setSavedCardToast(null);
+        setRightPaneOpen(true);
+        setCompanionTab('highlights');
+        return;
+      }
       const target = flashcards.find((c) => c.id === cardId);
       if (target) {
         setSavedCardToast(null);
         handleStartEditCard(target);
       }
     },
-    [flashcards, handleStartEditCard]
+    [flashcards, handleStartEditCard, savedCardToast]
   );
 
-  const handleRequestPdfSnip = useCallback((mode: 'image' | 'occlusion') => {
+  const handleRequestPdfSnip = useCallback((mode: 'image' | 'occlusion' | 'excerpt') => {
     setRequestedSnipMode(mode);
     setRequestedDragTool('snip-card');
   }, []);
+
+  const handleSelectCaptureMode = useCallback(
+    (nextMode: CaptureMode, opts?: { activateSnip?: boolean }) => {
+      const shouldActivateSnip = opts?.activateSnip !== false;
+      setCaptureMode(nextMode);
+      try {
+        window.localStorage.setItem('lexicon-capture-mode', nextMode);
+      } catch {
+        // ignore storage errors
+      }
+      if (nextMode === 'image') {
+        setRequestedSnipMode('image');
+        setRequestedDragTool(shouldActivateSnip ? 'snip-card' : 'none');
+        setCardDraft((prev) => (prev.editingCardId ? prev : { ...prev, type: 'image' }));
+      } else if (nextMode === 'image-occlusion') {
+        setRequestedSnipMode('occlusion');
+        setRequestedDragTool(shouldActivateSnip ? 'snip-card' : 'none');
+        setCardDraft((prev) => (prev.editingCardId ? prev : { ...prev, type: 'image-occlusion' }));
+      } else if (nextMode === 'excerpt') {
+        setRequestedSnipMode('excerpt');
+        setRequestedDragTool('none');
+      } else if (nextMode === 'annotate') {
+        setRequestedDragTool('none');
+      } else {
+        setRequestedDragTool('none');
+        setCardDraft((prev) => (prev.editingCardId ? prev : { ...prev, type: nextMode }));
+      }
+    },
+    []
+  );
 
   // Optional AI Cloze generator from marked highlights (visible ONLY when aiEnabled is ON)
   const handleGenerateAiCloze = async () => {
@@ -1330,7 +1754,7 @@ export default function App() {
           back: it.back,
           sourceQuote: it.sourceQuote,
           bbox: it.bbox,
-          tags: ['cards'],
+          tags: [],
           interval: 1,
           repetitions: 0,
           easeFactor: 2.5,
@@ -1350,32 +1774,250 @@ export default function App() {
     }
   };
 
-  const handleRateFlashcard = async (cardId: string, rating: SrsRating) => {
-    const card = flashcards.find((c) => c.id === cardId);
-    if (!card) return;
-    const nextStats = calculateSM2(card, rating);
-    const updated: FlashcardRecord = {
-      ...card,
-      ...nextStats,
-      lastReviewedAt: Date.now(),
-    };
-    await saveFlashcard(updated);
-    setFlashcards((prev) =>
-      prev.map((c) => (c.id === cardId ? updated : c)).sort((a, b) => a.dueDate - b.dueDate)
-    );
-  };
-
-  const handleDeleteFlashcard = useCallback(async (cardId: string) => {
-    await deleteFlashcard(cardId);
-    setFlashcards((prev) => prev.filter((c) => c.id !== cardId));
+  const loadAllStudyCards = useCallback(async () => {
+    const all = await getAllFlashcards();
+    setAllDeckCards(all);
   }, []);
+
+  const handleOpenStudyMode = useCallback(() => {
+    loadAllStudyCards().catch(() => {});
+    setStudyModeOpen(true);
+  }, [loadAllStudyCards]);
+
+  const handleRateFlashcard = useCallback(
+    async (cardId: string, rating: SrsRating) => {
+      const card =
+        flashcards.find((c) => c.id === cardId) ??
+        allDeckCards.find((c) => c.id === cardId);
+      if (!card) return;
+      const nextStats = calculateSM2(card, rating);
+      const updated: FlashcardRecord = {
+        ...card,
+        ...nextStats,
+        lastReviewedAt: Date.now(),
+      };
+      await saveFlashcard(updated);
+      recordCardReview();
+      emitPluginEvent('card-reviewed', { cardId, rating, ts: Date.now() });
+      setFlashcards((prev) =>
+        prev.some((c) => c.id === cardId)
+          ? prev.map((c) => (c.id === cardId ? updated : c)).sort((a, b) => a.dueDate - b.dueDate)
+          : prev
+      );
+      setAllDeckCards((prev) =>
+        prev.some((c) => c.id === cardId)
+          ? prev.map((c) => (c.id === cardId ? updated : c)).sort((a, b) => a.dueDate - b.dueDate)
+          : prev
+      );
+    },
+    [allDeckCards, flashcards]
+  );
+
+  const handleToggleCardTag = useCallback(
+    async (cardId: string, tag: StudyTag) => {
+      const card =
+        flashcards.find((c) => c.id === cardId) ??
+        allDeckCards.find((c) => c.id === cardId);
+      if (!card) return;
+      const nextTags = toggleCustomTag(card.tags, tag);
+      const updated: FlashcardRecord = { ...card, tags: nextTags };
+      setFlashcards((prev) =>
+        prev.some((c) => c.id === cardId)
+          ? prev.map((c) => (c.id === cardId ? updated : c))
+          : prev
+      );
+      setAllDeckCards((prev) =>
+        prev.some((c) => c.id === cardId)
+          ? prev.map((c) => (c.id === cardId ? updated : c))
+          : prev
+      );
+      await saveFlashcard(updated);
+    },
+    [allDeckCards, flashcards]
+  );
+
+  const workspaceTags = useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (raw: string) => {
+      const clean = raw.trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!map.has(key)) map.set(key, clean);
+    };
+    for (const h of highlights) for (const t of h.tags ?? []) add(t);
+    for (const p of focusPins) for (const t of p.tags ?? []) add(t);
+    for (const c of flashcards) for (const t of c.tags ?? []) add(t);
+    for (const c of allDeckCards) for (const t of c.tags ?? []) add(t);
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [highlights, focusPins, flashcards, allDeckCards]);
+
+  const handleIsolateOcclusionCard = useCallback(
+    async (cardId: string) => {
+      const card =
+        flashcards.find((c) => c.id === cardId) ??
+        allDeckCards.find((c) => c.id === cardId);
+      if (!card) return;
+      const isolated = isolateOcclusionCard(card);
+      if (!isolated) return;
+      await saveFlashcard(isolated);
+      setFlashcards((prev) =>
+        prev.some((c) => c.id === cardId)
+          ? prev.map((c) => (c.id === cardId ? isolated : c))
+          : prev
+      );
+      setAllDeckCards((prev) =>
+        prev.some((c) => c.id === cardId)
+          ? prev.map((c) => (c.id === cardId ? isolated : c))
+          : prev
+      );
+      const sourceDoc = documents.find((d) => d.id === isolated.docId);
+      showSavedToast(
+        isolated.id,
+        'Isolated target mask',
+        getStudyPageInfo(sourceDoc ?? null, isolated.page).label
+      );
+    },
+    [allDeckCards, documents, flashcards, showSavedToast]
+  );
+
+  const handleSplitOcclusionCard = useCallback(
+    async (cardId: string) => {
+      const card =
+        flashcards.find((c) => c.id === cardId) ??
+        allDeckCards.find((c) => c.id === cardId);
+      if (!card) return;
+      const splits = splitOcclusionCard(card);
+      if (splits.length <= 1) return;
+      await deleteFlashcard(cardId);
+      for (const s of splits) {
+        await saveFlashcard(s);
+      }
+      if (card.docId === activeDocId) {
+        setFlashcards((prev) =>
+          [...splits, ...prev.filter((c) => c.id !== cardId)].sort((a, b) => a.dueDate - b.dueDate)
+        );
+      }
+      setAllDeckCards((prev) =>
+        prev.length > 0
+          ? [...splits, ...prev.filter((c) => c.id !== cardId)].sort((a, b) => a.dueDate - b.dueDate)
+          : prev
+      );
+      const sourceDoc = documents.find((d) => d.id === card.docId);
+      showSavedToast(
+        splits[0].id,
+        `Split into ${splits.length} cards`,
+        getStudyPageInfo(sourceDoc ?? null, card.page).label,
+        'card',
+        splits.map((s) => s.id)
+      );
+    },
+    [activeDocId, allDeckCards, documents, flashcards, showSavedToast]
+  );
+
+  const cleanupOrphanOcclusionPins = useCallback(
+    async (removedCards: FlashcardRecord[], remainingDocCards: FlashcardRecord[]) => {
+      const removedOcc = removedCards.filter((c) => c.type === 'image-occlusion');
+      if (removedOcc.length === 0) return;
+
+      const sameBox = (a?: NormalizedRect, b?: NormalizedRect) => {
+        if (!a || !b) return false;
+        const eps = 0.005;
+        return (
+          Math.abs(a.x - b.x) < eps &&
+          Math.abs(a.y - b.y) < eps &&
+          Math.abs(a.w - b.w) < eps &&
+          Math.abs(a.h - b.h) < eps
+        );
+      };
+
+      const pinIdsToDelete = new Set<string>();
+      for (const card of removedOcc) {
+        if (card.docId !== activeDocId) continue;
+        if (card.sourcePinId) {
+          const stillUsed = remainingDocCards.some(
+            (r) => r.docId === card.docId && r.sourcePinId === card.sourcePinId
+          );
+          if (!stillUsed) {
+            pinIdsToDelete.add(card.sourcePinId);
+          }
+          continue;
+        }
+        // Fallback for legacy occlusion cards created before sourcePinId existed
+        if (card.bbox) {
+          const matchedPin = focusPins.find(
+            (p) =>
+              p.kind === 'image-occlusion' &&
+              p.docId === card.docId &&
+              p.page === card.page &&
+              sameBox(p.bbox, card.bbox)
+          );
+          if (matchedPin) {
+            const stillUsed = remainingDocCards.some(
+              (r) =>
+                r.docId === card.docId &&
+                r.type === 'image-occlusion' &&
+                r.page === card.page &&
+                (r.sourcePinId === matchedPin.id || sameBox(r.bbox, matchedPin.bbox))
+            );
+            if (!stillUsed) {
+              pinIdsToDelete.add(matchedPin.id);
+            }
+          }
+        }
+      }
+
+      if (pinIdsToDelete.size > 0) {
+        setFocusPins((prev) => prev.filter((p) => !pinIdsToDelete.has(p.id)));
+        for (const pinId of pinIdsToDelete) {
+          await deleteFocusPin(pinId);
+        }
+      }
+    },
+    [activeDocId, focusPins]
+  );
+
+  const handleDeleteFlashcard = useCallback(
+    async (cardId: string) => {
+      const target =
+        flashcards.find((c) => c.id === cardId) ??
+        allDeckCards.find((c) => c.id === cardId);
+      const remainingActive = flashcards.filter((c) => c.id !== cardId);
+      setFlashcards(remainingActive);
+      setAllDeckCards((prev) => prev.filter((c) => c.id !== cardId));
+      setSavedCardToast((prev) =>
+        prev && (prev.cardId === cardId || prev.batchIds?.includes(cardId)) ? null : prev
+      );
+      await deleteFlashcard(cardId);
+      if (target) {
+        await cleanupOrphanOcclusionPins([target], remainingActive);
+      }
+    },
+    [allDeckCards, cleanupOrphanOcclusionPins, flashcards]
+  );
 
   const handleUndoSavedCard = useCallback(
     async (cardId: string) => {
+      const isExcerpt = savedCardToast?.kind === 'excerpt' && savedCardToast.cardId === cardId;
+      const batchIds =
+        savedCardToast?.cardId === cardId && savedCardToast.batchIds?.length
+          ? savedCardToast.batchIds
+          : [cardId];
       setSavedCardToast(null);
-      await handleDeleteFlashcard(cardId);
+      if (isExcerpt) {
+        await handleRemoveFocusPin(cardId);
+      } else {
+        const idSet = new Set(batchIds);
+        const removedCards = flashcards.filter((c) => idSet.has(c.id));
+        const remainingActive = flashcards.filter((c) => !idSet.has(c.id));
+        setFlashcards(remainingActive);
+        setAllDeckCards((prev) => prev.filter((c) => !idSet.has(c.id)));
+        for (const id of batchIds) {
+          await deleteFlashcard(id);
+        }
+        await cleanupOrphanOcclusionPins(removedCards, remainingActive);
+      }
     },
-    [handleDeleteFlashcard]
+    [cleanupOrphanOcclusionPins, flashcards, handleRemoveFocusPin, savedCardToast]
   );
 
   // WebLLM load/unload & custom MLC registry handlers
@@ -1530,6 +2172,193 @@ export default function App() {
     return 'No AI Imported (Offline)';
   }, [aiIsCloud, settings.cloudByok.model, settings.customMlcModels, loadedWebLLMModel]);
 
+  // Global customizable PC keyboard shortcuts
+  useEffect(() => {
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (recordingShortcutRef.current) return;
+      // Do not hijack shortcuts while any modal dialog is open (except Escape handled by modals)
+      if (aiModalOpen || settingsOpen || toolsInfoOpen || libraryOpen || studyModeOpen) return;
+
+      // Global document search shortcut (Ctrl/Cmd+F)
+      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        setSearchOpen(true);
+        return;
+      }
+
+      // Global command palette shortcut (Ctrl/Cmd+K)
+      if (
+        enabledPlugins['command-palette'] &&
+        (e.ctrlKey || e.metaKey) &&
+        !e.altKey &&
+        !e.shiftKey &&
+        e.key.toLowerCase() === 'k'
+      ) {
+        e.preventDefault();
+        setActivePluginId((cur) => (cur === 'command-palette' ? null : 'command-palette'));
+        setPluginMenuOpen(false);
+        return;
+      }
+
+      if (isEditableTarget(e.target)) return;
+
+      const sc = settings.shortcuts;
+      if (matchesShortcut(e, sc.toggleLeftPane)) {
+        e.preventDefault();
+        setLeftPaneOpen((v) => !v);
+      } else if (matchesShortcut(e, sc.toggleRightPane)) {
+        e.preventDefault();
+        setRightPaneOpen((v) => !v);
+      } else if (matchesShortcut(e, sc.toggleAnnotate)) {
+        e.preventDefault();
+        setShortcutSignal({ action: 'toggle-annotate', nonce: Date.now() + Math.random() });
+      } else if (matchesShortcut(e, sc.toggleDial)) {
+        e.preventDefault();
+        setShortcutSignal({ action: 'toggle-dial', nonce: Date.now() + Math.random() });
+      } else if (matchesShortcut(e, sc.toggleReaderMode)) {
+        e.preventDefault();
+        persistSettings({
+          ...settings,
+          readerMode: settings.readerMode === 'continuous' ? 'single' : 'continuous',
+        });
+      } else if (matchesShortcut(e, sc.toggleFitWidth)) {
+        e.preventDefault();
+        persistSettings({
+          ...settings,
+          fitToWidth: !settings.fitToWidth,
+          zoom: !settings.fitToWidth ? 1.0 : settings.zoom,
+        });
+      } else if (matchesShortcut(e, sc.toggleCrop)) {
+        e.preventDefault();
+        setShortcutSignal({ action: 'toggle-crop', nonce: Date.now() + Math.random() });
+      } else if (matchesShortcut(e, sc.zoomIn)) {
+        e.preventDefault();
+        persistSettings({
+          ...settings,
+          fitToWidth: false,
+          zoom: Math.min(2.5, Math.round((settings.zoom + 0.15) * 100) / 100),
+        });
+      } else if (matchesShortcut(e, sc.zoomOut)) {
+        e.preventDefault();
+        persistSettings({
+          ...settings,
+          fitToWidth: false,
+          zoom: Math.max(0.5, Math.round((settings.zoom - 0.15) * 100) / 100),
+        });
+      } else if (matchesShortcut(e, sc.prevPage) && activeDoc) {
+        e.preventDefault();
+        handleExplicitPageJump(Math.max(1, currentPage - 1));
+      } else if (matchesShortcut(e, sc.nextPage) && activeDoc) {
+        e.preventDefault();
+        handleExplicitPageJump(Math.min(activeDoc.pageCount, currentPage + 1));
+      } else if (matchesShortcut(e, sc.openLibrary)) {
+        e.preventDefault();
+        setLibraryOpen(true);
+      } else if (matchesShortcut(e, sc.openSettings)) {
+        e.preventDefault();
+        setSettingsOpen(true);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [
+    settings,
+    aiModalOpen,
+    settingsOpen,
+    toolsInfoOpen,
+    libraryOpen,
+    studyModeOpen,
+    enabledPlugins,
+    activeDoc,
+    currentPage,
+    persistSettings,
+    handleExplicitPageJump,
+  ]);
+
+  const refreshActiveWorkspace = useCallback(async () => {
+    if (!activeDocId) {
+      const all = await getAllFlashcards();
+      setAllDeckCards(all);
+      return;
+    }
+    const [hls, pins, strokes, fcs, all] = await Promise.all([
+      getHighlightsByDoc(activeDocId),
+      getFocusPinsByDoc(activeDocId),
+      getInkStrokesByDoc(activeDocId),
+      getFlashcardsByDoc(activeDocId),
+      getAllFlashcards(),
+    ]);
+    setHighlights(hls);
+    setFocusPins(pins);
+    setInkStrokes(strokes);
+    setFlashcards(fcs);
+    setAllDeckCards(all);
+  }, [activeDocId]);
+
+  const pluginContext = useMemo<PluginHostContext>(
+    () => ({
+      documents,
+      activeDoc,
+      activeDocId,
+      currentPage,
+      highlights,
+      focusPins,
+      flashcards,
+      theme: settings.theme,
+      pageTheme: settings.pageTheme,
+      readerMode: settings.readerMode,
+      leftPaneOpen,
+      rightPaneOpen,
+      openDocument: (docId, page) => {
+        if (activeDocId && activeDocId !== docId) {
+          flushPendingLastPage();
+        }
+        if (!openDocIds.includes(docId)) {
+          setOpenDocIds((prev) => [...prev, docId]);
+        }
+        const target = documents.find((d) => d.id === docId);
+        const restored = page ?? docLastPagesRef.current.get(docId) ?? target?.lastPage ?? 1;
+        setPageJumpRequest(null);
+        setActiveDocId(docId);
+        setCurrentPage(restored);
+      },
+      jumpToTarget: handleJumpToTarget,
+      toggleLeftPane: () => setLeftPaneOpen((v) => !v),
+      toggleRightPane: () => setRightPaneOpen((v) => !v),
+      setReaderMode: (mode) => persistSettings({ ...settings, readerMode: mode }),
+      setTheme: (theme) => persistSettings({ ...settings, theme }),
+      setPageTheme: (pageTheme) => persistSettings({ ...settings, pageTheme }),
+      openLibrary: () => setLibraryOpen(true),
+      openSearch: () => setSearchOpen(true),
+      openStudyMode: handleOpenStudyMode,
+      openSettings: () => setSettingsOpen(true),
+      openPlugin: (id) => {
+        if (enabledPlugins[id]) setActivePluginId(id);
+      },
+      closePlugin: () => setActivePluginId(null),
+      refreshWorkspace: refreshActiveWorkspace,
+    }),
+    [
+      documents,
+      activeDoc,
+      activeDocId,
+      currentPage,
+      highlights,
+      focusPins,
+      flashcards,
+      settings,
+      leftPaneOpen,
+      rightPaneOpen,
+      openDocIds,
+      flushPendingLastPage,
+      handleJumpToTarget,
+      persistSettings,
+      handleOpenStudyMode,
+      enabledPlugins,
+      refreshActiveWorkspace,
+    ]
+  );
+
   return (
     <div
       data-ui-id="lexicon-root"
@@ -1545,25 +2374,57 @@ export default function App() {
         aiEngineLabel={aiEngineLabel}
         aiIsCloud={aiIsCloud}
         aiIsWebLLM={aiIsWebLLM}
+        totalDueCount={flashcards.filter((c) => c.dueDate <= Date.now()).length}
         onOpenLibrary={() => setLibraryOpen(true)}
         onToggleLeftPane={() => setLeftPaneOpen((v) => !v)}
         onToggleRightPane={() => setRightPaneOpen((v) => !v)}
+        onOpenStudyMode={handleOpenStudyMode}
+        searchOpen={searchOpen}
+        onToggleSearch={() => setSearchOpen((v) => !v)}
+        pluginsMenuOpen={pluginMenuOpen}
+        hasActivePlugin={Boolean(activePluginId)}
+        activePluginId={activePluginId}
+        pinnedPluginIds={pinnedPluginIds}
+        enabledPlugins={enabledPlugins}
+        timerBadge={timerBadge}
+        onTogglePluginsMenu={() => setPluginMenuOpen((v) => !v)}
+        onOpenPlugin={(id) => {
+          setPluginMenuOpen(false);
+          setActivePluginId((cur) => (cur === id ? null : id));
+        }}
         onSelectDocTab={(docId) => {
-          setActiveDocId(docId);
+          if (docId === activeDocId) return;
+          flushPendingLastPage();
           const target = documents.find((d) => d.id === docId);
-          const p = target?.lastPage || 1;
-          setCurrentPage(p);
-          setPageJumpRequest({ docId, page: p, flash: false, nonce: Date.now() + Math.random() });
+          const restoredPage = docLastPagesRef.current.get(docId) ?? target?.lastPage ?? 1;
+          setPageJumpRequest(null);
+          setActiveDocId(docId);
+          setCurrentPage(restoredPage);
         }}
         onCloseDocTab={(docId) => {
+          flushPendingLastPage();
           setOpenDocIds((prev) => {
             const next = prev.filter((id) => id !== docId);
             if (activeDocId === docId) {
-              setActiveDocId(next[0] ?? null);
-              setCurrentPage(1);
+              const nextDocId = next[0] ?? null;
+              setPageJumpRequest(null);
+              setActiveDocId(nextDocId);
+              if (nextDocId) {
+                const target = documents.find((d) => d.id === nextDocId);
+                setCurrentPage(docLastPagesRef.current.get(nextDocId) ?? target?.lastPage ?? 1);
+              } else {
+                setCurrentPage(1);
+              }
             }
             return next;
           });
+        }}
+        onCloseAllTabs={() => {
+          flushPendingLastPage();
+          setOpenDocIds([]);
+          setPageJumpRequest(null);
+          setActiveDocId(null);
+          setCurrentPage(1);
         }}
         onChangeReaderMode={(mode: ReaderMode) =>
           persistSettings({ ...settings, readerMode: mode })
@@ -1614,6 +2475,20 @@ export default function App() {
                 onRateFlashcard={handleRateFlashcard}
                 onDeleteFlashcard={handleDeleteFlashcard}
                 onJumpToCitation={handleJumpToCitation}
+                onOpenStudyMode={handleOpenStudyMode}
+                onIsolateOcclusionCard={handleIsolateOcclusionCard}
+                onSplitOcclusionCard={handleSplitOcclusionCard}
+                onToggleCardTag={handleToggleCardTag}
+                workspaceTags={workspaceTags}
+                shortcutsPaused={
+                  searchOpen ||
+                  Boolean(activePluginId) ||
+                  studyModeOpen ||
+                  settingsOpen ||
+                  aiModalOpen ||
+                  libraryOpen ||
+                  toolsInfoOpen
+                }
               />
               <div
                 role="separator"
@@ -1642,9 +2517,14 @@ export default function App() {
             highlights={highlights}
             focusPins={focusPins}
             inkStrokes={inkStrokes}
+            availableTags={workspaceTags}
             pageJumpRequest={pageJumpRequest}
             requestedDragTool={requestedDragTool}
             requestedSnipMode={requestedSnipMode}
+            captureMode={captureMode}
+            shortcutSignal={shortcutSignal}
+            onSelectCaptureMode={handleSelectCaptureMode}
+            onCreateExcerpt={handleCreateExcerpt}
             onClearRequestedDragTool={() => setRequestedDragTool('none')}
             activeDraftHint={activeDraftHint}
             savedCardToast={savedCardToast}
@@ -1675,7 +2555,10 @@ export default function App() {
               persistSettings({ ...settings, writing })
             }
             onOpenToolsInfo={() => setToolsInfoOpen(true)}
+            onOpenLibrary={() => setLibraryOpen(true)}
+            onOpenSearch={() => setSearchOpen(true)}
             onCreateHighlight={handleCreateHighlight}
+            onUpdateHighlightNote={handleUpdateHighlightNote}
             onToggleHighlightTag={handleToggleHighlightTag}
             onDeleteHighlight={handleDeleteHighlight}
             onAddFocusPin={handleAddFocusPin}
@@ -1715,6 +2598,7 @@ export default function App() {
                 currentPage={currentPage}
                 highlights={highlights}
                 focusPins={focusPins}
+                workspaceTags={workspaceTags}
                 activeTab={companionTab}
                 onChangeTab={setCompanionTab}
                 onJumpToOutline={handleJumpToOutline}
@@ -1731,85 +2615,199 @@ export default function App() {
         </div>
       )}
 
-      {/* Drawers & Modals */}
-      <LibraryDrawer
-        open={libraryOpen}
-        documents={documents}
-        activeDocId={activeDocId}
-        importing={importingPdf}
-        importStatus={importStatus}
-        importError={importError}
-        onClose={() => setLibraryOpen(false)}
-        onImportFiles={handleImportFiles}
-        onOpenDocument={(docId) => {
-          if (!openDocIds.includes(docId)) {
-            setOpenDocIds((prev) => [...prev, docId]);
-          }
-          setActiveDocId(docId);
-          const target = documents.find((d) => d.id === docId);
-          const p = target?.lastPage || 1;
-          setCurrentPage(p);
-          setPageJumpRequest({ docId, page: p, flash: false, nonce: Date.now() + Math.random() });
-        }}
-        onDeleteDocument={handleDeleteDocument}
-      />
+      {/* Drawers & Modals (code-split & loaded on demand) */}
+      <Suspense fallback={null}>
+        {libraryOpen && (
+          <LibraryDrawer
+            open={libraryOpen}
+            documents={documents}
+            activeDocId={activeDocId}
+            importing={importingPdf}
+            importStatus={importStatus}
+            importError={importError}
+            onClose={() => setLibraryOpen(false)}
+            onImportFiles={handleImportFiles}
+            onOpenDocument={(docId) => {
+              if (docId === activeDocId) return;
+              flushPendingLastPage();
+              if (!openDocIds.includes(docId)) {
+                setOpenDocIds((prev) => [...prev, docId]);
+              }
+              const target = documents.find((d) => d.id === docId);
+              const restoredPage = docLastPagesRef.current.get(docId) ?? target?.lastPage ?? 1;
+              setPageJumpRequest(null);
+              setActiveDocId(docId);
+              setCurrentPage(restoredPage);
+            }}
+            onDeleteDocument={handleDeleteDocument}
+          />
+        )}
 
-      {aiEnabled && (
-        <AIConfigModal
-          open={aiModalOpen}
-          initialTab={aiModalTab}
-          settings={settings}
-          hasWebGPU={hasWebGPU}
-          loadedWebLLMModel={loadedWebLLMModel}
-          loadingWebLLM={loadingWebLLM}
-          webllmProgress={webllmProgress}
-          webllmError={webllmError}
-          indexedChunkCount={indexedChunkCount}
-          onClose={() => setAiModalOpen(false)}
-          onLoadWebLLM={(modelId) => handleLoadWebLLM(modelId)}
-          onUnloadWebLLM={handleUnloadWebLLM}
-          onAddCustomMlcModel={handleAddCustomMlcModel}
-          onRemoveCustomMlcModel={handleRemoveCustomMlcModel}
-          onToggleNeuralEmbeddings={handleToggleNeuralEmbeddings}
-          onSaveCloudByok={handleSaveCloudByok}
+        {aiEnabled && aiModalOpen && (
+          <AIConfigModal
+            open={aiModalOpen}
+            initialTab={aiModalTab}
+            settings={settings}
+            hasWebGPU={hasWebGPU}
+            loadedWebLLMModel={loadedWebLLMModel}
+            loadingWebLLM={loadingWebLLM}
+            webllmProgress={webllmProgress}
+            webllmError={webllmError}
+            indexedChunkCount={indexedChunkCount}
+            onClose={() => setAiModalOpen(false)}
+            onLoadWebLLM={(modelId) => handleLoadWebLLM(modelId)}
+            onUnloadWebLLM={handleUnloadWebLLM}
+            onAddCustomMlcModel={handleAddCustomMlcModel}
+            onRemoveCustomMlcModel={handleRemoveCustomMlcModel}
+            onToggleNeuralEmbeddings={handleToggleNeuralEmbeddings}
+            onSaveCloudByok={handleSaveCloudByok}
+          />
+        )}
+
+        {settingsOpen && (
+          <SettingsModal
+            open={settingsOpen}
+            theme={settings.theme}
+            pageTheme={settings.pageTheme}
+            stylusDefaultMode={settings.writing.stylusDefaultMode ?? 'annotate'}
+            shortcuts={settings.shortcuts}
+            aiEnabled={aiEnabled}
+            aiEngineLabel={aiEngineLabel}
+            importedModelCount={settings.customMlcModels.length}
+            onClose={() => setSettingsOpen(false)}
+            onChangeTheme={(theme: AppTheme) => persistSettings({ ...settings, theme })}
+            onChangePageTheme={(pageTheme: PageTheme) => persistSettings({ ...settings, pageTheme })}
+            onChangeStylusDefaultMode={(stylusDefaultMode: StylusDefaultMode) =>
+              persistSettings({
+                ...settings,
+                writing: { ...settings.writing, stylusDefaultMode },
+              })
+            }
+            onChangeShortcuts={(shortcuts: KeyboardShortcutsConfig) =>
+              persistSettings({ ...settings, shortcuts })
+            }
+            onRecordingShortcutChange={(recording) => {
+              recordingShortcutRef.current = recording;
+            }}
+            onToggleAiEnabled={(enabled: boolean) => {
+              persistSettings({ ...settings, aiEnabled: enabled });
+              if (!enabled) {
+                setAiModalOpen(false);
+                aiProvider.terminateIdleWorkers().catch(() => {});
+                setLoadedWebLLMModel(null);
+                setIndexedChunkCount(0);
+              }
+            }}
+            onOpenAiImport={(targetTab) => {
+              setAiModalTab(targetTab);
+              setAiModalOpen(true);
+            }}
+            enabledPlugins={enabledPlugins}
+            onTogglePlugin={(id, enabled) => {
+              const next = setPluginEnabled(id, enabled);
+              setEnabledPlugins(next);
+              if (!enabled && activePluginId === id) {
+                setActivePluginId(null);
+              }
+            }}
+            pinnedPluginIds={pinnedPluginIds}
+            onTogglePinPlugin={(id) => {
+              setPinnedPluginIds(togglePluginPinned(id));
+            }}
+            pluginContext={pluginContext}
+            onResetDemoCorpus={async () => {
+              const seeded = await seedDemoCorpus();
+              const refreshed = await getAllDocuments();
+              setDocuments(refreshed);
+              setOpenDocIds(refreshed.map((d) => d.id));
+              if (seeded[0]) {
+                const firstStudy = seeded[0].lastPage || 1;
+                setActiveDocId(seeded[0].id);
+                setCurrentPage(firstStudy);
+              }
+              if (settings.aiEnabled) {
+                await syncRagIndex(refreshed);
+              }
+            }}
+          />
+        )}
+
+        {toolsInfoOpen && (
+          <ToolsInfoModal
+            open={toolsInfoOpen}
+            aiEnabled={aiEnabled}
+            aiEngineLabel={aiEngineLabel}
+            aiIsCloud={aiIsCloud}
+            onClose={() => setToolsInfoOpen(false)}
+          />
+        )}
+
+        {studyModeOpen && (
+          <StudyModeModal
+            open={studyModeOpen}
+            documents={documents}
+            cards={allDeckCards}
+            activeDocId={activeDocId}
+            onClose={() => setStudyModeOpen(false)}
+            onRateCard={handleRateFlashcard}
+            onIsolateCard={handleIsolateOcclusionCard}
+            onSplitCard={handleSplitOcclusionCard}
+            onToggleCardTag={handleToggleCardTag}
+            workspaceTags={workspaceTags}
+            onEditCard={(card) => {
+              setStudyModeOpen(false);
+              if (card.docId !== activeDocId) {
+                flushPendingLastPage();
+                if (!openDocIds.includes(card.docId)) {
+                  setOpenDocIds((prev) => [...prev, card.docId]);
+                }
+                setPageJumpRequest(null);
+                setActiveDocId(card.docId);
+                setCurrentPage(card.page);
+              }
+              handleStartEditCard(card);
+            }}
+            onJumpToSource={(docId, page) => {
+              setStudyModeOpen(false);
+              if (docId !== activeDocId) {
+                flushPendingLastPage();
+                if (!openDocIds.includes(docId)) {
+                  setOpenDocIds((prev) => [...prev, docId]);
+                }
+                setActiveDocId(docId);
+              }
+              handleJumpToTarget({ docId, page, flash: false });
+            }}
+          />
+        )}
+
+        {searchOpen && (
+          <SearchModal
+            open={searchOpen}
+            documents={documents}
+            activeDocId={activeDocId}
+            onClose={() => setSearchOpen(false)}
+            onJumpToResult={handleJumpToTarget}
+          />
+        )}
+      </Suspense>
+
+      {pluginMenuOpen && (
+        <PluginLauncherMenu
+          enabledPlugins={enabledPlugins}
+          activePluginId={activePluginId}
+          onSelectPlugin={(id) =>
+            setActivePluginId((cur) => (cur === id ? null : id))
+          }
+          onClose={() => setPluginMenuOpen(false)}
         />
       )}
 
-      <SettingsModal
-        open={settingsOpen}
-        theme={settings.theme}
-        aiEnabled={aiEnabled}
-        aiEngineLabel={aiEngineLabel}
-        importedModelCount={settings.customMlcModels.length}
-        onClose={() => setSettingsOpen(false)}
-        onChangeTheme={(theme: AppTheme) => persistSettings({ ...settings, theme })}
-        onToggleAiEnabled={(enabled: boolean) => {
-          persistSettings({ ...settings, aiEnabled: enabled });
-          if (!enabled) setAiModalOpen(false);
-        }}
-        onOpenAiImport={(targetTab) => {
-          setAiModalTab(targetTab);
-          setAiModalOpen(true);
-        }}
-        onResetDemoCorpus={async () => {
-          const seeded = await seedDemoCorpus();
-          const refreshed = await getAllDocuments();
-          setDocuments(refreshed);
-          setOpenDocIds(refreshed.map((d) => d.id));
-          if (seeded[0]) {
-            const firstStudy = seeded[0].lastPage || 1;
-            setActiveDocId(seeded[0].id);
-            setCurrentPage(firstStudy);
-          }
-          await syncRagIndex(refreshed);
-        }}
-      />
-      <ToolsInfoModal
-        open={toolsInfoOpen}
-        aiEnabled={aiEnabled}
-        aiEngineLabel={aiEngineLabel}
-        aiIsCloud={aiIsCloud}
-        onClose={() => setToolsInfoOpen(false)}
+      <PluginHost
+        activePluginId={activePluginId}
+        enabledPlugins={enabledPlugins}
+        ctx={pluginContext}
+        onClose={() => setActivePluginId(null)}
       />
     </div>
   );

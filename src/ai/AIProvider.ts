@@ -570,23 +570,49 @@ async function callCloudByok(
 }
 
 export class LexiconAIProvider {
-  private ragRpc: WorkerRpc;
-  private localFallbackRpc: WorkerRpc;
+  private ragWorker: Worker | null = null;
+  private ragRpc: WorkerRpc | null = null;
+  private localFallbackWorker: Worker | null = null;
+  private localFallbackRpc: WorkerRpc | null = null;
   private webllmWorker: Worker | null = null;
   private webllmEngine: WebWorkerMLCEngine | null = null;
   private loadedWebLlmModel: string | null = null;
   private loadedModelSpec: LocalModelSpec | null = null;
   private indexedChunkCount = 0;
 
-  constructor() {
-    const ragWorker = new Worker(new URL('../workers/rag.worker.ts', import.meta.url), {
-      type: 'module',
-    });
-    const fallbackWorker = new Worker(new URL('../workers/llm.worker.ts', import.meta.url), {
-      type: 'module',
-    });
-    this.ragRpc = new WorkerRpc(ragWorker);
-    this.localFallbackRpc = new WorkerRpc(fallbackWorker);
+  private ensureRagRpc(): WorkerRpc {
+    if (!this.ragRpc) {
+      this.ragWorker = new Worker(new URL('../workers/rag.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      this.ragRpc = new WorkerRpc(this.ragWorker);
+    }
+    return this.ragRpc;
+  }
+
+  private ensureFallbackRpc(): WorkerRpc {
+    if (!this.localFallbackRpc) {
+      this.localFallbackWorker = new Worker(new URL('../workers/llm.worker.ts', import.meta.url), {
+        type: 'module',
+      });
+      this.localFallbackRpc = new WorkerRpc(this.localFallbackWorker);
+    }
+    return this.localFallbackRpc;
+  }
+
+  async terminateIdleWorkers(): Promise<void> {
+    await this.unloadWebLLM();
+    if (this.ragWorker) {
+      this.ragWorker.terminate();
+      this.ragWorker = null;
+      this.ragRpc = null;
+      this.indexedChunkCount = 0;
+    }
+    if (this.localFallbackWorker) {
+      this.localFallbackWorker.terminate();
+      this.localFallbackWorker = null;
+      this.localFallbackRpc = null;
+    }
   }
 
   getActiveLocalModel(): string | null {
@@ -630,7 +656,7 @@ export class LexiconAIProvider {
         }
       }
     }
-    const res = await this.ragRpc.call<{ indexedCount: number; durationMs: number }>(
+    const res = await this.ensureRagRpc().call<{ indexedCount: number; durationMs: number }>(
       'INDEX_CHUNKS',
       chunks
     );
@@ -639,16 +665,17 @@ export class LexiconAIProvider {
   }
 
   async setNeuralEmbeddings(enable: boolean): Promise<boolean> {
-    const res = await this.ragRpc.call<{ neuralActive: boolean }>('ENABLE_NEURAL_EMBEDDINGS', {
-      enable,
-    });
+    const res = await this.ensureRagRpc().call<{ neuralActive: boolean }>(
+      'ENABLE_NEURAL_EMBEDDINGS',
+      { enable }
+    );
     return res.neuralActive;
   }
 
   async checkWebGPU(): Promise<{ hasWebGPU: boolean; loadedModelId: string | null }> {
-    const res = await this.localFallbackRpc.call<{ hasWebGPU: boolean }>('CHECK_WEBGPU', {});
+    const hasWebGPU = typeof navigator !== 'undefined' && 'gpu' in navigator;
     return {
-      hasWebGPU: res.hasWebGPU,
+      hasWebGPU,
       loadedModelId: this.loadedWebLlmModel,
     };
   }
@@ -728,7 +755,7 @@ export class LexiconAIProvider {
     page: number;
     limit?: number;
   }): Promise<RagSearchHit[]> {
-    return this.ragRpc.call<RagSearchHit[]>('SEARCH', params);
+    return this.ensureRagRpc().call<RagSearchHit[]>('SEARCH', params);
   }
 
   async answerQuery(params: {
@@ -817,7 +844,7 @@ export class LexiconAIProvider {
       }
     }
 
-    const local = await this.localFallbackRpc.call<{ text: string; engineLabel: string }>(
+    const local = await this.ensureFallbackRpc().call<{ text: string; engineLabel: string }>(
       'CHAT_GENERATE',
       {
         prompt: params.prompt,
@@ -1019,7 +1046,7 @@ export class LexiconAIProvider {
       }
     }
 
-    return this.localFallbackRpc.call<GeneratedClozeItem[]>('GENERATE_CLOZE', {
+    return this.ensureFallbackRpc().call<GeneratedClozeItem[]>('GENERATE_CLOZE', {
       hits,
       count,
     });
@@ -1168,7 +1195,7 @@ export class LexiconAIProvider {
     }
 
     if (generated.length === 0) {
-      generated = await this.localFallbackRpc.call<GeneratedMCQItem[]>('GENERATE_MCQ', {
+      generated = await this.ensureFallbackRpc().call<GeneratedMCQItem[]>('GENERATE_MCQ', {
         hits,
         poolHits,
         count,
@@ -1236,7 +1263,7 @@ export class LexiconAIProvider {
       }
     }
 
-    return this.localFallbackRpc.call<string>('EXPLAIN_WRONG_MCQ', {
+    return this.ensureFallbackRpc().call<string>('EXPLAIN_WRONG_MCQ', {
       question: params.mcq.question,
       chosenOption,
       correctOption,

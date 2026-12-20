@@ -7,27 +7,47 @@ import {
 } from './pdfStorage';
 
 export type AppTheme = 'high-contrast-light' | 'true-black-oled' | 'warm-paper';
+export type PageTheme =
+  | 'crisp-white'
+  | 'soft-ivory'
+  | 'warm-sepia'
+  | 'sage-calm'
+  | 'dim-slate'
+  | 'warm-night'
+  | 'oled-night';
 export type ReaderMode = 'continuous' | 'single';
 export type RagScope = 'page' | 'document' | 'folder';
 export type HighlightColor = 'yellow' | 'cyan' | 'magenta' | 'lime';
-export type StudyTag = 'quiz' | 'cards' | 'table' | 'image-occlusion' | 'summary';
+export type StudyTag = string;
 export type SrsRating = 0 | 1 | 2 | 3; // 0: Again, 1: Hard, 2: Good, 3: Easy
 
-export const ALL_STUDY_TAGS: StudyTag[] = [
+export const LEGACY_DEFAULT_TAGS = new Set<string>([
   'quiz',
   'cards',
   'table',
   'image-occlusion',
   'summary',
-];
+]);
 
-export const STUDY_TAG_LABELS: Record<StudyTag, string> = {
-  quiz: 'Quiz',
-  cards: 'Cards',
-  table: 'Table',
-  'image-occlusion': 'Occlusion',
-  summary: 'Summary',
-};
+export function normalizeTag(raw: string): string {
+  return raw.trim().replace(/\s+/g, ' ');
+}
+
+export function stripLegacyDefaultTags(tags?: string[]): string[] {
+  if (!tags || tags.length === 0) return [];
+  return tags.filter((t) => !LEGACY_DEFAULT_TAGS.has(t.trim().toLowerCase()));
+}
+
+export function toggleCustomTag(tags: string[] | undefined, rawTag: string): string[] {
+  const clean = normalizeTag(rawTag);
+  if (!clean) return tags ?? [];
+  const list = tags ?? [];
+  const lower = clean.toLowerCase();
+  if (list.some((t) => t.toLowerCase() === lower)) {
+    return list.filter((t) => t.toLowerCase() !== lower);
+  }
+  return [...list, clean];
+}
 
 export interface NormalizedRect {
   x: number; // 0..1 from left
@@ -65,10 +85,12 @@ export interface TocItem {
   bbox?: NormalizedRect;
 }
 
+export type OcclusionMode = 'hide-all-guess-one' | 'hide-one-guess-one' | 'all-at-once';
+
 export interface FocusPinRecord {
   id: string;
   docId: string;
-  kind: 'topic' | 'zone' | 'outline' | 'passage' | 'table' | 'image-occlusion';
+  kind: 'topic' | 'zone' | 'outline' | 'passage' | 'table' | 'image-occlusion' | 'excerpt';
   label: string;
   text: string;
   page: number;
@@ -76,6 +98,9 @@ export interface FocusPinRecord {
   tags?: StudyTag[];
   imageDataUrl?: string; // cropped figure/table snapshot for Image Occlusion / Table cards
   occlusionRects?: NormalizedRect[]; // normalized mask boxes inside imageDataUrl (0..1)
+  occlusionMode?: OcclusionMode;
+  occlusionLabels?: string[];
+  occlusionGroups?: number[]; // 1-based group id aligned to occlusionRects
   createdAt: number;
 }
 
@@ -83,6 +108,7 @@ export interface ConceptNode {
   id: string;
   label: string;
   weight: number;
+  excerpt?: string;
   pages: { docId: string; docTitle: string; page: number; paragraphId: string; bbox: NormalizedRect }[];
 }
 
@@ -186,6 +212,13 @@ export interface FlashcardRecord {
   imageSide?: 'front' | 'back';
   backImageDataUrl?: string;
   occlusionRects?: NormalizedRect[];
+  occlusionMode?: OcclusionMode;
+  occlusionTargetIndex?: number; // primary target mask index (legacy + convenience)
+  occlusionTargetIndices?: number[]; // all target mask indices for grouped cards
+  occlusionLabels?: string[]; // optional answer labels aligned to occlusionRects
+  occlusionGroups?: number[]; // optional 1-based group ids aligned to occlusionRects
+  occlusionGroupId?: string; // shared id for batch undo / grouping
+  sourcePinId?: string; // linked PDF focus pin id so deleting cards cleans up the document mark
   tags?: StudyTag[];
   // SM-2 Spaced Repetition fields
   interval: number; // days
@@ -255,26 +288,66 @@ export interface PageCropConfig {
   enabled: boolean;
   top: number; // 0..0.30 normalized header crop ratio
   bottom: number; // 0..0.30 normalized footer crop ratio
+  left: number; // 0..0.30 normalized left margin crop ratio
+  right: number; // 0..0.30 normalized right margin crop ratio
   seamless: boolean; // remove page gaps so document flows continuously
 }
+
+export type StylusDefaultMode = 'select' | 'annotate';
 
 export interface WritingConfig {
   palmRejection: boolean;
   stylusOnly: boolean;
+  stylusDefaultMode: StylusDefaultMode;
   penColor: string;
   penWidth: number;
   highlighterColor: string;
   highlighterWidth: number;
 }
 
+export type ShortcutActionId =
+  | 'toggleLeftPane'
+  | 'toggleRightPane'
+  | 'toggleAnnotate'
+  | 'toggleDial'
+  | 'toggleReaderMode'
+  | 'toggleFitWidth'
+  | 'toggleCrop'
+  | 'prevPage'
+  | 'nextPage'
+  | 'zoomIn'
+  | 'zoomOut'
+  | 'openLibrary'
+  | 'openSettings';
+
+export type KeyboardShortcutsConfig = Record<ShortcutActionId, string>;
+
+export const DEFAULT_SHORTCUTS: KeyboardShortcutsConfig = {
+  toggleLeftPane: '[',
+  toggleRightPane: ']',
+  toggleAnnotate: 'a',
+  toggleDial: 'd',
+  toggleReaderMode: 'v',
+  toggleFitWidth: 'w',
+  toggleCrop: 'c',
+  prevPage: 'arrowleft',
+  nextPage: 'arrowright',
+  zoomIn: '=',
+  zoomOut: '-',
+  openLibrary: 'l',
+  openSettings: ',',
+};
+
 export interface AppSettings {
   id: 'global';
   theme: AppTheme;
+  pageTheme: PageTheme;
   readerMode: ReaderMode;
   zoom: number;
   fitToWidth: boolean;
   pageCrop: PageCropConfig;
   writing: WritingConfig;
+  shortcuts: KeyboardShortcutsConfig;
   webllmModel: string;
   aiEnabled: boolean;
   aiDefaultOffMigrated?: boolean;
@@ -290,6 +363,7 @@ export interface AppSettings {
 export const DEFAULT_SETTINGS: AppSettings = {
   id: 'global',
   theme: 'high-contrast-light',
+  pageTheme: 'crisp-white',
   readerMode: 'continuous',
   zoom: 1.0,
   fitToWidth: false,
@@ -297,16 +371,20 @@ export const DEFAULT_SETTINGS: AppSettings = {
     enabled: false,
     top: 0.08,
     bottom: 0.08,
+    left: 0,
+    right: 0,
     seamless: true,
   },
   writing: {
     palmRejection: true,
     stylusOnly: false,
+    stylusDefaultMode: 'annotate',
     penColor: '#1d4ed8',
     penWidth: 2.2,
     highlighterColor: '#facc15',
     highlighterWidth: 16,
   },
+  shortcuts: { ...DEFAULT_SHORTCUTS },
   webllmModel: '',
   aiEnabled: false,
   aiDefaultOffMigrated: true,
@@ -678,6 +756,16 @@ export async function getPageText(docId: string, page: number): Promise<PageText
   return (await db.get('pageTexts', `${docId}:${page}`)) ?? null;
 }
 
+export async function getPageTextsByDoc(docId: string): Promise<PageTextRecord[]> {
+  const db = await getLexiconDB();
+  return db.getAllFromIndex('pageTexts', 'by-doc', docId);
+}
+
+export async function getAllPageTexts(): Promise<PageTextRecord[]> {
+  const db = await getLexiconDB();
+  return db.getAll('pageTexts');
+}
+
 export async function getIndexedPageNumbers(docId: string): Promise<Set<number>> {
   const db = await getLexiconDB();
   const set = new Set<number>();
@@ -731,31 +819,49 @@ export async function updateDocumentMeta(
 
 export async function deleteDocument(docId: string): Promise<void> {
   const db = await getLexiconDB();
-  await db.delete('documents', docId);
-  await db.delete('pdfBlobs', docId);
-  await deletePdfFromOpfs(docId);
-  await db.delete('cornellNotes', docId);
+  const tx = db.transaction(
+    [
+      'documents',
+      'pdfBlobs',
+      'cornellNotes',
+      'pageTexts',
+      'highlights',
+      'focusPins',
+      'inkStrokes',
+      'flashcards',
+      'mcqs',
+    ],
+    'readwrite'
+  );
 
-  // Clean up all per-page text records for this document via cursor
-  const ptTx = db.transaction('pageTexts', 'readwrite');
-  const ptIndex = ptTx.store.index('by-doc');
-  let ptCursor = await ptIndex.openCursor(docId);
-  while (ptCursor) {
-    await ptCursor.delete();
-    ptCursor = await ptCursor.continue();
+  tx.objectStore('documents').delete(docId);
+  tx.objectStore('pdfBlobs').delete(docId);
+  tx.objectStore('cornellNotes').delete(docId);
+
+  const indexedStores = [
+    'pageTexts',
+    'highlights',
+    'focusPins',
+    'inkStrokes',
+    'flashcards',
+    'mcqs',
+  ] as const;
+
+  for (const storeName of indexedStores) {
+    let cursor = await tx.objectStore(storeName).index('by-doc').openCursor(docId);
+    while (cursor) {
+      await cursor.delete();
+      cursor = await cursor.continue();
+    }
   }
-  await ptTx.done;
 
-  const hls = await db.getAllFromIndex('highlights', 'by-doc', docId);
-  for (const h of hls) await db.delete('highlights', h.id);
-  const pins = await db.getAllFromIndex('focusPins', 'by-doc', docId);
-  for (const p of pins) await db.delete('focusPins', p.id);
-  const strokes = await db.getAllFromIndex('inkStrokes', 'by-doc', docId);
-  for (const s of strokes) await db.delete('inkStrokes', s.id);
-  const fcs = await db.getAllFromIndex('flashcards', 'by-doc', docId);
-  for (const f of fcs) await db.delete('flashcards', f.id);
-  const mcqs = await db.getAllFromIndex('mcqs', 'by-doc', docId);
-  for (const m of mcqs) await db.delete('mcqs', m.id);
+  await tx.done;
+  await deletePdfFromOpfs(docId);
+}
+
+export async function getAllHighlights(): Promise<HighlightRecord[]> {
+  const db = await getLexiconDB();
+  return db.getAll('highlights');
 }
 
 export async function getHighlightsByDoc(docId: string): Promise<HighlightRecord[]> {
@@ -772,6 +878,11 @@ export async function saveHighlight(hl: HighlightRecord): Promise<void> {
 export async function deleteHighlight(id: string): Promise<void> {
   const db = await getLexiconDB();
   await db.delete('highlights', id);
+}
+
+export async function getAllFocusPins(): Promise<FocusPinRecord[]> {
+  const db = await getLexiconDB();
+  return db.getAll('focusPins');
 }
 
 export async function getFocusPinsByDoc(docId: string): Promise<FocusPinRecord[]> {
@@ -835,6 +946,12 @@ export async function saveCornellNote(note: CornellNoteRecord): Promise<void> {
   await db.put('cornellNotes', note);
 }
 
+export async function getAllFlashcards(): Promise<FlashcardRecord[]> {
+  const db = await getLexiconDB();
+  const cards = await db.getAll('flashcards');
+  return cards.sort((a, b) => a.dueDate - b.dueDate);
+}
+
 export async function getFlashcardsByDoc(docId: string): Promise<FlashcardRecord[]> {
   const db = await getLexiconDB();
   const cards = await db.getAllFromIndex('flashcards', 'by-doc', docId);
@@ -890,13 +1007,22 @@ export async function loadSettings(): Promise<AppSettings> {
   if (!saved) return DEFAULT_SETTINGS;
 
   const needsAiDefaultMigration = !saved.aiDefaultOffMigrated;
+  const derivedPageTheme: PageTheme =
+    saved.pageTheme ??
+    (saved.theme === 'true-black-oled'
+      ? 'oled-night'
+      : saved.theme === 'warm-paper'
+      ? 'warm-sepia'
+      : 'crisp-white');
   const merged: AppSettings = {
     ...DEFAULT_SETTINGS,
     ...saved,
+    pageTheme: derivedPageTheme,
     aiEnabled: needsAiDefaultMigration ? false : Boolean(saved.aiEnabled),
     aiDefaultOffMigrated: true,
     pageCrop: { ...DEFAULT_SETTINGS.pageCrop, ...(saved.pageCrop ?? {}) },
     writing: { ...DEFAULT_SETTINGS.writing, ...(saved.writing ?? {}) },
+    shortcuts: { ...DEFAULT_SHORTCUTS, ...(saved.shortcuts ?? {}) },
     customMlcModels: Array.isArray(saved.customMlcModels) ? saved.customMlcModels : [],
     cloudByok: { ...DEFAULT_SETTINGS.cloudByok, ...saved.cloudByok },
   };

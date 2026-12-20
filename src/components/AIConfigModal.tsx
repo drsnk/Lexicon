@@ -192,14 +192,15 @@ export const AIConfigModal: React.FC<AIConfigModalProps> = ({
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
-        <div className="h-11 px-4 bg-metro-surface border-b border-metro-border flex items-center justify-between shrink-0">
+        <div className="h-10 px-3.5 bg-metro-surface border-b border-metro-border flex items-center justify-between shrink-0">
           <div className="flex items-center gap-2">
             <Cpu className="w-4 h-4 text-metro-accent" />
-            <span className="text-sm font-bold text-metro-ink">Import &amp; Configure Your AI</span>
+            <span className="text-xs font-bold text-metro-ink">AI</span>
           </div>
           <button
             type="button"
             onClick={onClose}
+            title="Close AI Configuration"
             aria-label="Close AI Configuration"
             className="h-7 w-7 flex items-center justify-center border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] cursor-pointer"
           >
@@ -207,43 +208,46 @@ export const AIConfigModal: React.FC<AIConfigModalProps> = ({
           </button>
         </div>
 
-        {/* Navigation Tabs */}
+        {/* Icon-First Navigation Tabs */}
         <div className="grid grid-cols-3 border-b border-metro-border bg-metro-surface shrink-0">
           <button
             type="button"
             onClick={() => setTab('local')}
-            className={`h-9 text-xs font-semibold flex items-center justify-center gap-1.5 border-r border-metro-border cursor-pointer whitespace-nowrap px-2 ${
+            title="Local MLC Models"
+            aria-label="Local MLC Models"
+            className={`h-9 flex items-center justify-center border-r border-metro-border cursor-pointer ${
               tab === 'local'
-                ? 'bg-metro-bg text-metro-ink border-b-2 border-b-metro-accent'
+                ? 'bg-metro-bg text-metro-accent border-b-2 border-b-metro-accent'
                 : 'text-metro-muted hover:text-metro-ink'
             }`}
           >
-            <Cpu className="w-3.5 h-3.5 shrink-0" />
-            <span>Import Local AI</span>
+            <Cpu className="w-4 h-4 shrink-0" />
           </button>
           <button
             type="button"
             onClick={() => setTab('guide')}
-            className={`h-9 text-xs font-semibold flex items-center justify-center gap-1.5 border-r border-metro-border cursor-pointer whitespace-nowrap px-2 ${
+            title="Hugging Face Guide"
+            aria-label="Hugging Face Guide"
+            className={`h-9 flex items-center justify-center border-r border-metro-border cursor-pointer ${
               tab === 'guide'
-                ? 'bg-metro-bg text-metro-ink border-b-2 border-b-metro-accent'
+                ? 'bg-metro-bg text-metro-accent border-b-2 border-b-metro-accent'
                 : 'text-metro-muted hover:text-metro-ink'
             }`}
           >
-            <BookOpen className="w-3.5 h-3.5 shrink-0" />
-            <span>Hugging Face Guide</span>
+            <BookOpen className="w-4 h-4 shrink-0" />
           </button>
           <button
             type="button"
             onClick={() => setTab('cloud')}
-            className={`h-9 text-xs font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap px-2 ${
+            title="Custom API (BYOK)"
+            aria-label="Custom API"
+            className={`h-9 flex items-center justify-center cursor-pointer ${
               tab === 'cloud'
-                ? 'bg-metro-bg text-metro-ink border-b-2 border-b-metro-accent'
+                ? 'bg-metro-bg text-metro-accent border-b-2 border-b-metro-accent'
                 : 'text-metro-muted hover:text-metro-ink'
             }`}
           >
-            <Cloud className="w-3.5 h-3.5 shrink-0" />
-            <span>Custom API</span>
+            <Cloud className="w-4 h-4 shrink-0" />
           </button>
         </div>
 
@@ -251,46 +255,37 @@ export const AIConfigModal: React.FC<AIConfigModalProps> = ({
           {/* TAB 1: IMPORT LOCAL AI (HUGGING FACE MLC) */}
           <section
             data-ui-id="webllm-model-selector"
-            className={tab === 'local' ? 'space-y-4' : 'hidden'}
+            className={tab === 'local' ? 'space-y-3.5' : 'hidden'}
           >
-            {/* Runtime capability summary */}
-            <div className="border border-metro-border bg-metro-surface p-3 rounded-[2px] flex items-center justify-between gap-2 flex-wrap text-xs">
-              <div className="space-y-0.5">
-                <div className="font-semibold text-metro-ink">
-                  Bring Your Own Local Model (Hugging Face MLC)
-                </div>
-                <div className="text-[11px] text-metro-muted">
-                  No base AI providers are bundled. Import any WebGPU-compatible MLC model directly from Hugging Face.
-                </div>
-              </div>
-              <span className="font-mono text-[11px] tabular-nums text-metro-muted whitespace-nowrap">
-                {indexedChunkCount} chunks · WebGPU: {hasWebGPU ? 'Ready' : 'Unavailable'}
+            {/* Compact Runtime Strip */}
+            <div className="border border-metro-border bg-metro-surface px-3 py-2 rounded-[2px] flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums">
+              <span className="font-semibold text-metro-ink">MLC · WebGPU</span>
+              <span className="text-metro-muted">
+                {indexedChunkCount} · {hasWebGPU ? 'GPU ✓' : 'No GPU'}
               </span>
             </div>
 
             {/* Imported Models List */}
             <div className="space-y-2">
               <div className="flex items-center justify-between">
-                <span className="text-xs font-semibold text-metro-ink">Your Imported Models</span>
+                <span className="text-xs font-semibold text-metro-ink">Models</span>
                 <span className="text-[11px] font-mono tabular-nums text-metro-muted">
-                  {importedModels.length} imported
+                  {importedModels.length}
                 </span>
               </div>
 
               {importedModels.length === 0 ? (
-                <div className="border border-dashed border-metro-border bg-metro-surface/50 p-4 rounded-[2px] text-center space-y-1.5">
-                  <p className="text-xs font-medium text-metro-ink">No AI models imported yet</p>
-                  <p className="text-[11px] text-metro-muted max-w-md mx-auto leading-relaxed">
-                    Paste a Hugging Face MLC repository URL below to run inference locally in your browser, or open the{' '}
-                    <button
-                      type="button"
-                      onClick={() => setTab('guide')}
-                      className="text-metro-accent underline font-medium cursor-pointer"
-                    >
-                      Hugging Face Guide
-                    </button>{' '}
-                    to see supported model families and step-by-step instructions.
-                  </p>
+                <div className="border border-dashed border-metro-border bg-metro-surface/50 py-5 px-4 rounded-[2px] flex items-center justify-center gap-2 text-metro-muted">
+                  <Cpu className="w-5 h-5 opacity-40" />
+                  <button
+                    type="button"
+                    onClick={() => setTab('guide')}
+                    title="Hugging Face Guide"
+                    aria-label="Hugging Face Guide"
+                    className="h-7 w-7 border border-metro-border bg-metro-bg text-metro-accent hover:border-metro-accent rounded-[2px] flex items-center justify-center cursor-pointer"
+                  >
+                    <BookOpen className="w-3.5 h-3.5" />
+                  </button>
                 </div>
               ) : (
                 <div className="divide-y divide-metro-border border border-metro-border rounded-[2px]">
@@ -428,27 +423,27 @@ export const AIConfigModal: React.FC<AIConfigModalProps> = ({
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-1.5 text-xs font-bold text-metro-ink">
                   <Link2 className="w-3.5 h-3.5 text-metro-accent" />
-                  <span>Import Model from Hugging Face</span>
+                  <span>Hugging Face</span>
                 </div>
                 <button
                   type="button"
                   onClick={() => setTab('guide')}
+                  title="Hugging Face Guide"
+                  aria-label="Hugging Face Guide"
                   className="text-[11px] font-semibold text-metro-accent hover:underline flex items-center gap-1 cursor-pointer"
                 >
-                  <span>How to find models</span>
+                  <BookOpen className="w-3 h-3" />
                   <ArrowRight className="w-3 h-3" />
                 </button>
               </div>
 
               <div className="space-y-1">
-                <label className="block text-[11px] font-medium text-metro-muted">
-                  Hugging Face Repository URL or org/repo (must be MLC-compiled, ending in -MLC)
-                </label>
                 <input
                   type="text"
                   value={hfInput}
                   onChange={(e) => applyHfInput(e.target.value)}
-                  placeholder="mlc-ai/Llama-3.2-1B-Instruct-q4f16_1-MLC  or  https://huggingface.co/..."
+                  placeholder="org/model-q4f16_1-MLC"
+                  aria-label="Hugging Face MLC repository URL or org/repo"
                   className="w-full h-8 px-2.5 text-xs font-mono bg-metro-bg border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
                 />
                 {autoMatchNotice && (
@@ -740,13 +735,10 @@ export const AIConfigModal: React.FC<AIConfigModalProps> = ({
             data-ui-id="cloud-byok-settings"
             className={tab === 'cloud' ? 'space-y-3' : 'hidden'}
           >
-            <div className="border border-metro-border bg-metro-surface p-3 rounded-[2px] text-xs text-metro-muted leading-relaxed">
-              Optionally connect your own external or self-hosted API endpoint (such as Ollama, vLLM, LM Studio, or a personal cloud API). No base providers are pre-configured; credentials stay solely in your browser&apos;s IndexedDB.
-            </div>
-
-            <label className="flex items-center justify-between border border-metro-border p-2.5 rounded-[2px] cursor-pointer">
-              <span className="text-xs font-semibold text-metro-ink">
-                Enable custom external API endpoint
+            <label className="flex items-center justify-between border border-metro-border bg-metro-surface px-3 py-2 rounded-[2px] cursor-pointer">
+              <span className="flex items-center gap-2 text-xs font-semibold text-metro-ink">
+                <Cloud className="w-3.5 h-3.5 text-metro-accent" />
+                <span>Custom API</span>
               </span>
               <input
                 type="checkbox"

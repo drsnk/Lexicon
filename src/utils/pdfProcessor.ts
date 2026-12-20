@@ -123,9 +123,340 @@ const STOP_WORDS = new Set([
   'here', 'across', 'rather', 'instead', 'however', 'whereas', 'thus', 'therefore', 'since',
   'every', 'single', 'multiple', 'recent', 'modern', 'initial', 'long', 'term', 'short',
   'contents', 'subject', 'index', 'department', 'monograph', 'series', 'lecture', 'seminar',
-  'compendium', 'reference', 'reader', 'according', 'compared', 'shows', 'shown', 'reveals',
-  'acknowledgements', 'acknowledgments', 'preface', 'copyright', 'edition', 'dedication',
+  'compendium', 'reference', 'references', 'reader', 'according', 'compared', 'shows', 'shown',
+  'reveals', 'acknowledgements', 'acknowledgments', 'preface', 'copyright', 'edition', 'dedication',
+  'example', 'examples', 'although', 'another', 'several', 'certain', 'general', 'similar',
+  'common', 'major', 'important', 'possible', 'different', 'specific', 'available', 'required',
+  'current', 'overall', 'primary', 'various', 'further', 'second', 'third', 'fourth', 'fifth',
+  'final', 'total', 'large', 'small', 'right', 'left', 'state', 'point', 'points', 'case',
+  'cases', 'fact', 'part', 'parts', 'form', 'forms', 'type', 'types', 'kind', 'kinds', 'time',
+  'times', 'year', 'years', 'data', 'work', 'note', 'notes', 'list', 'overview', 'summary',
+  'introduction', 'conclusion', 'conclusions', 'appendix', 'bibliography', 'glossary',
+  'following', 'including', 'whether', 'among', 'above', 'below', 'until', 'again', 'always',
+  'never', 'almost', 'already', 'always', 'still', 'still', 'even', 'much', 'very', 'well',
+  'high', 'higher', 'lower', 'low', 'good', 'better', 'best', 'given', 'make', 'makes', 'made',
+  'need', 'needs', 'used', 'uses', 'must', 'may', 'might', 'shall', 'does', 'did', 'done',
+  'been', 'same', 'next', 'last', 'back', 'down', 'away', 'just', 'like', 'know', 'take',
+  'come', 'find', 'give', 'keep', 'turn', 'move', 'show', 'mean', 'help', 'call', 'play',
+  'question', 'questions', 'answer', 'answers', 'review', 'problem', 'problems', 'method',
+  'methods', 'approach', 'approaches', 'result', 'results', 'group', 'groups', 'number',
+  'numbers', 'value', 'values', 'level', 'levels', 'order', 'change', 'changes', 'cause',
+  'causes', 'effect', 'effects', 'role', 'roles', 'factor', 'factors', 'area', 'areas',
+  'line', 'lines', 'hand', 'side', 'step', 'steps', 'term', 'terms', 'word', 'words',
+  'body', 'text', 'book', 'books', 'paper', 'papers', 'journal', 'press', 'university',
+  'author', 'authors', 'editor', 'editors', 'volume', 'issue', 'fig', 'tab', 'see', 'also',
+  'true', 'false', 'yes', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight',
+  'nine', 'ten', 'per', 'via', 'etc', 'all', 'any', 'our', 'your', 'its', 'his', 'her',
+  'people', 'person', 'human', 'humans', 'things', 'thing', 'way', 'ways', 'something',
+  'anything', 'everything', 'nothing', 'others', 'present', 'future', 'past', 'early',
+  'late', 'later', 'earlier', 'begin', 'begins', 'end', 'ends', 'start', 'starts',
 ]);
+
+const GENERIC_HEADING_RE =
+  /^(table of contents|contents|subject index|index|introduction|overview|summary|key points|key takeaways|review questions|practice questions|discussion|conclusion|conclusions|references|bibliography|glossary|appendix|acknowledgements|acknowledgments|preface|foreword|abstract|background|notes|further reading|exercises|problems|objectives|learning objectives|chapter \d+|section \d+|part \d+|unit \d+)$/i;
+
+const GENERIC_CONCEPT_ENDINGS = new Set([
+  'however', 'therefore', 'moreover', 'furthermore', 'meanwhile', 'otherwise', 'consequently',
+  'additionally', 'specifically', 'particularly', 'especially', 'generally', 'typically',
+  'usually', 'normally', 'recently', 'frequently', 'eventually', 'ultimately', 'effectively',
+  'significantly', 'importantly', 'interestingly', 'crucially', 'namely', 'similarly',
+  'conversely', 'alternatively', 'accordingly', 'nonetheless', 'nevertheless', 'whereas',
+  'although', 'because', 'despite', 'unlike', 'providing', 'combining', 'comparing', 'showing',
+  'using', 'making', 'taking', 'giving', 'becoming', 'including', 'excluding', 'following',
+]);
+
+function stemSimple(word: string): string {
+  const w = word.toLowerCase();
+  if (w.length <= 4) return w;
+  if (w.endsWith('ies') && w.length > 5) return w.slice(0, -3) + 'y';
+  if (w.endsWith('es') && /(ches|shes|sses|xes|zes)$/.test(w)) return w.slice(0, -2);
+  if (w.endsWith('s') && !w.endsWith('ss') && !w.endsWith('is') && !w.endsWith('us')) {
+    return w.slice(0, -1);
+  }
+  return w;
+}
+
+function canonicalConceptKey(label: string): string {
+  return label
+    .toLowerCase()
+    .replace(/\s*\([^)]+\)\s*$/, '')
+    .split(/\s+/)
+    .map(stemSimple)
+    .join(' ')
+    .trim();
+}
+
+function formatConceptLabel(raw: string): string {
+  return raw
+    .replace(/\s+/g, ' ')
+    .trim()
+    .split(' ')
+    .map((w) => {
+      if (w.startsWith('(') && w.endsWith(')')) return w;
+      if (w.length <= 6 && /[A-Z]{2,}/.test(w)) return w;
+      if (/^[a-z]{1,3}[A-Z]/.test(w)) return w; // preserve mRNA, dlPFC, pH
+      return w[0] ? w[0].toUpperCase() + w.slice(1) : w;
+    })
+    .join(' ');
+}
+
+function cleanConceptCandidate(raw: string): string | null {
+  const cleaned = raw
+    .replace(/^[\d.\s\-–—:;,]+/, '')
+    .replace(/[\s\-–—:;,]+$/, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (cleaned.length < 3 || cleaned.length > 46) return null;
+  if (/[•·…!?/\\|]/.test(cleaned)) return null;
+  if (GENERIC_HEADING_RE.test(cleaned)) return null;
+  if (/^\d[\d.\s\-]*$/.test(cleaned)) return null;
+  if (/^(fig|figure|table|tab|eq|equation|sec|chapter|ch|pp?)\s*\.?\s*\d/i.test(cleaned)) return null;
+
+  const base = cleaned.replace(/\s*\([^)]+\)\s*$/, '').trim();
+  const words = base.split(/\s+/).filter(Boolean);
+  if (words.length === 0 || words.length > 4) return null;
+
+  const lowerWords = words.map((w) => w.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  if (lowerWords.some((w) => !w || /^\d+$/.test(w))) {
+    // Allow hyphenated/alphanumeric codes like Type-2 or 5-HT only if not pure digits
+    if (lowerWords.every((w) => !w || /^\d+$/.test(w))) return null;
+  }
+
+  // Strip-check start/end words: concepts never start or end on filler words
+  const first = lowerWords[0];
+  const last = lowerWords[lowerWords.length - 1];
+  if (STOP_WORDS.has(first) || STOP_WORDS.has(last)) return null;
+  if (GENERIC_CONCEPT_ENDINGS.has(first) || GENERIC_CONCEPT_ENDINGS.has(last)) return null;
+  if (lowerWords.every((w) => STOP_WORDS.has(w) || w.length <= 2)) return null;
+  if (words.length === 1 && first.length <= 3 && !/^[A-Z]{2,}/.test(base) && !/^[a-z][A-Z]/.test(base)) {
+    return null;
+  }
+  // Reject plain adverbs ending in -ly as standalone concepts
+  if (words.length === 1 && /ly$/.test(first) && !/^(ally|belly|jelly|bully|anomaly|family)$/i.test(first)) {
+    return null;
+  }
+
+  return cleaned;
+}
+
+function makeConceptExcerpt(paraText: string, term: string): string {
+  const flat = paraText.replace(/\s+/g, ' ').trim();
+  if (flat.length <= 145) return flat;
+  const sentences = flat.split(/(?<=[.!?])\s+/);
+  const needle = term.toLowerCase().replace(/\s*\([^)]+\)\s*$/, '');
+  const hit = sentences.find((s) => s.toLowerCase().includes(needle) && s.length >= 28);
+  const chosen = hit ?? sentences[0] ?? flat;
+  return chosen.length > 155 ? `${chosen.slice(0, 152).trimEnd()}…` : chosen;
+}
+
+interface RankedConceptBucket {
+  label: string;
+  count: number;
+  headingHits: number;
+  acronymDef: boolean;
+  midSentenceHits: number;
+  bestExcerpt: string;
+  bestExcerptScore: number;
+  pages: Map<
+    string,
+    { docId: string; docTitle: string; page: number; paragraphId: string; bbox: NormalizedRect }
+  >;
+}
+
+function extractParagraphCandidates(
+  para: PageParagraph
+): Array<{ term: string; bonusHeading: boolean; isAcronymDef: boolean; isMidSentence: boolean }> {
+  const results: Array<{
+    term: string;
+    bonusHeading: boolean;
+    isAcronymDef: boolean;
+    isMidSentence: boolean;
+  }> = [];
+  const text = para.text;
+  if (text.length < 6) return results;
+
+  // 1. Defined terms with acronyms — highest precision signal in textbooks & papers
+  const acronymDefRe =
+    /\b([A-Za-z][A-Za-z\-]+(?:\s+[A-Za-z][A-Za-z\-]+){1,3})\s*\(([A-Z][A-Za-z0-9\-]{1,7})\)/g;
+  let m: RegExpExecArray | null;
+  while ((m = acronymDefRe.exec(text)) !== null) {
+    const cleaned = cleanConceptCandidate(`${m[1]} (${m[2]})`);
+    if (cleaned) {
+      results.push({ term: cleaned, bonusHeading: false, isAcronymDef: true, isMidSentence: true });
+    }
+  }
+
+  // 2. Clean section headings (high semantic signal — titles actually name the concepts!)
+  if (para.isHeading && text.length <= 84) {
+    const stripped = stripLeadingNumbering(text);
+    for (const part of stripped.split(/[:—–]|,\s+(?=[A-Z])|\s+vs\.?\s+|\s+versus\s+/i)) {
+      const cleaned = cleanConceptCandidate(part);
+      if (cleaned) {
+        results.push({ term: cleaned, bonusHeading: true, isAcronymDef: false, isMidSentence: true });
+      }
+    }
+  }
+
+  // 3. Multi-word Title-Case noun phrases (e.g. "Working Memory", "Action Potential")
+  const titlePhraseRe =
+    /\b([A-Z][a-zA-Z0-9\-]{2,}(?:\s+(?:of|and|for|in)?\s*[A-Z][a-zA-Z0-9\-]{2,}){1,2})\b/g;
+  while ((m = titlePhraseRe.exec(text)) !== null) {
+    const raw = m[1].replace(/\s+(?:of|and|for|in)\s*$/i, '').trim();
+    const cleaned = cleanConceptCandidate(raw);
+    if (cleaned) {
+      const before = text.slice(Math.max(0, m.index - 2), m.index);
+      const isMid = m.index > 0 && !/[.!?]\s*$/.test(before);
+      results.push({ term: cleaned, bonusHeading: false, isAcronymDef: false, isMidSentence: isMid });
+    }
+  }
+
+  // 4. True technical acronyms / mixed-case biomedical terms (GABA, mRNA, dlPFC, ATP, NMDA, fMRI)
+  const techAcronymRe = /\b([A-Z]{2,6}(?:-\d+)?|[a-z]{1,3}[A-Z]{2,}[a-z0-9]*)\b/g;
+  while ((m = techAcronymRe.exec(text)) !== null) {
+    const token = m[1];
+    if (/^(II|III|IV|VI|VII|VIII|IX|XI|XII|US|UK|UN|PDF|OCR|FAQ|TOC|PAGE|FIG|TAB|NOTE|EDIT|HTTP|ISBN|ISSN|DOI|PMID|URL)$/.test(token)) {
+      continue;
+    }
+    const cleaned = cleanConceptCandidate(token);
+    if (cleaned) {
+      results.push({ term: cleaned, bonusHeading: false, isAcronymDef: false, isMidSentence: true });
+    }
+  }
+
+  // 5. Mid-sentence proper/domain single terms (ONLY when NOT at sentence start — kills "However", "Because", etc.!)
+  if (text.length >= 40) {
+    const properSingleRe = /\b([A-Z][a-z]{4,})\b/g;
+    while ((m = properSingleRe.exec(text)) !== null) {
+      const idx = m.index;
+      if (idx === 0) continue;
+      const before = text.slice(Math.max(0, idx - 3), idx);
+      if (/[.!?:\n]\s*$/.test(before)) continue; // skip sentence-start words
+      const cleaned = cleanConceptCandidate(m[1]);
+      if (cleaned) {
+        results.push({ term: cleaned, bonusHeading: false, isAcronymDef: false, isMidSentence: true });
+      }
+    }
+  }
+
+  // 6. Repeated hyphenated/lowercase technical bigrams inside body prose (e.g. "spaced repetition", "active recall")
+  if (!para.isHeading && text.length >= 60) {
+    const lowerWords = text
+      .toLowerCase()
+      .replace(/[^a-z0-9\-\s]/g, ' ')
+      .split(/\s+/)
+      .filter(Boolean);
+    for (let i = 0; i < lowerWords.length - 1; i++) {
+      const a = lowerWords[i];
+      const b = lowerWords[i + 1];
+      if (
+        a.length < 4 ||
+        b.length < 4 ||
+        STOP_WORDS.has(a) ||
+        STOP_WORDS.has(b) ||
+        GENERIC_CONCEPT_ENDINGS.has(a) ||
+        GENERIC_CONCEPT_ENDINGS.has(b)
+      ) {
+        continue;
+      }
+      const bigram = `${a} ${b}`;
+      if (bigram.length <= 36) {
+        results.push({ term: bigram, bonusHeading: false, isAcronymDef: false, isMidSentence: true });
+      }
+    }
+  }
+
+  return results;
+}
+
+function finalizeConceptBuckets(
+  termMap: Map<string, RankedConceptBucket>,
+  edgeMap: Map<string, ConceptEdge>,
+  totalPages: number
+): ConceptGraphData {
+  // Filter out running-header noise (appearing on >75% of pages in multi-page books) and weak singletons
+  const candidates = Array.from(termMap.entries()).filter(([, data]) => {
+    const distinctPages = new Set(Array.from(data.pages.values()).map((p) => `${p.docId}:${p.page}`)).size;
+    if (totalPages >= 8 && distinctPages / totalPages > 0.78 && !data.acronymDef) {
+      return false;
+    }
+    const isStrongSingle = data.acronymDef || data.headingHits >= 1;
+    const isRepeatedPhrase = data.label.includes(' ') && data.count >= 2;
+    const isStrongToken = !data.label.includes(' ') && data.midSentenceHits >= 2 && data.count >= 2;
+    return isStrongSingle || isRepeatedPhrase || isStrongToken;
+  });
+
+  const scoreOf = (d: RankedConceptBucket): number => {
+    const distinctPages = new Set(Array.from(d.pages.values()).map((p) => `${p.docId}:${p.page}`)).size;
+    const wordBonus = d.label.includes(' ') ? 3.5 : 0;
+    const acronymBonus = d.acronymDef ? 8 : 0;
+    const headingBonus = Math.min(3, d.headingHits) * 5.5;
+    const dispersionBonus = Math.min(8, distinctPages) * 2.2;
+    const freqBonus = Math.log2(1 + d.count) * 2.8;
+    return acronymBonus + headingBonus + wordBonus + dispersionBonus + freqBonus;
+  };
+
+  candidates.sort((a, b) => scoreOf(b[1]) - scoreOf(a[1]) || a[1].label.localeCompare(b[1].label));
+
+  // Suppress redundant fragment terms when a stronger parent concept already contains them
+  const kept: Array<[string, RankedConceptBucket]> = [];
+  for (const [key, data] of candidates) {
+    if (kept.length >= 24) break;
+    const keyTokens = key.split(' ');
+    const shadowedByParent = kept.some(([existingKey, existingData]) => {
+      if (existingKey === key) return true;
+      // Only suppress a shorter fragment if the longer concept appears >= half as often or is a heading/acronym
+      const existingTokens = existingKey.split(' ');
+      if (existingTokens.length > keyTokens.length && keyTokens.every((t) => existingTokens.includes(t))) {
+        return existingData.acronymDef || existingData.headingHits > 0 || existingData.count >= data.count * 0.45;
+      }
+      return false;
+    });
+    if (shadowedByParent) continue;
+    kept.push([key, data]);
+  }
+
+  const keepIds = new Set(kept.map(([id]) => id));
+  const nodes: ConceptNode[] = kept.map(([id, data]) => {
+    const perPage = new Map<
+      string,
+      { docId: string; docTitle: string; page: number; paragraphId: string; bbox: NormalizedRect }
+    >();
+    for (const occ of data.pages.values()) {
+      const pk = `${occ.docId}:${occ.page}`;
+      if (!perPage.has(pk)) perPage.set(pk, occ);
+      if (perPage.size >= 14) break;
+    }
+    return {
+      id,
+      label: data.label,
+      weight: Math.round(scoreOf(data) * 10) / 10,
+      excerpt: data.bestExcerpt || undefined,
+      pages: Array.from(perPage.values()).sort(
+        (a, b) => a.docTitle.localeCompare(b.docTitle) || a.page - b.page
+      ),
+    };
+  });
+
+  // Keep only strong, meaningful paragraph-level co-occurrence links (max 4 strongest per concept)
+  const validEdges = Array.from(edgeMap.values())
+    .filter((e) => keepIds.has(e.source) && keepIds.has(e.target) && e.weight >= 2)
+    .sort((a, b) => b.weight - a.weight);
+
+  const perNodeEdgeCount = new Map<string, number>();
+  const finalEdges: ConceptEdge[] = [];
+  for (const edge of validEdges) {
+    const ca = perNodeEdgeCount.get(edge.source) ?? 0;
+    const cb = perNodeEdgeCount.get(edge.target) ?? 0;
+    if (ca >= 4 || cb >= 4) continue;
+    finalEdges.push(edge);
+    perNodeEdgeCount.set(edge.source, ca + 1);
+    perNodeEdgeCount.set(edge.target, cb + 1);
+    if (finalEdges.length >= 48) break;
+  }
+
+  return { nodes, edges: finalEdges };
+}
 
 interface RawTextBox {
   str: string;
@@ -912,264 +1243,130 @@ export function extractTocAndIndexOutline(
 }
 
 /**
- * Full-PDF concept graph extractor: scans EVERY study page and paragraph across
- * all supplied documents without dropping topics or co-occurrence links.
+ * High-precision core-concept extractor: identifies only the strongest document concepts
+ * (defined acronyms, heading terms, mid-sentence named/technical terms, and repeated noun phrases),
+ * deduplicates substrings/plurals, filters boilerplate/running headers, and builds clean
+ * paragraph-level relationships capped to the top 24 concepts.
  */
 export function buildConceptGraphFromDocs(
   docs: Array<{ id: string; title: string; pages: PageTextData[] }>
 ): ConceptGraphData {
-  interface TermOcc {
-    label: string;
-    pages: Map<
-      string,
-      { docId: string; docTitle: string; page: number; paragraphId: string; bbox: NormalizedRect }
-    >;
-    count: number;
-  }
-
-  const termMap = new Map<string, TermOcc>();
-  const paragraphRecords: Array<{
-    docId: string;
-    page: number;
-    bbox: NormalizedRect;
-    terms: string[];
-  }> = [];
-  const pageRecords = new Map<
-    string,
-    { docId: string; page: number; bbox: NormalizedRect; terms: Set<string> }
-  >();
-
-  const normalizeLabel = (raw: string) =>
-    raw
-      .replace(/\s+/g, ' ')
-      .trim()
-      .split(' ')
-      .map((w) => {
-        if (w.length <= 4 && /[A-Z]{2,}/.test(w)) return w;
-        if (/^[a-z]+[A-Z]/.test(w)) return w; // preserve dlPFC, mRNA, pH
-        return w[0] ? w[0].toUpperCase() + w.slice(1) : w;
-      })
-      .join(' ');
-
-  const registerTerm = (
-    raw: string,
-    docId: string,
-    docTitle: string,
-    page: number,
-    paragraphId: string,
-    bbox: NormalizedRect
-  ): string | null => {
-    const cleaned = raw
-      .replace(/^[\d.\s\-–—]+/, '')
-      .replace(/[^A-Za-z0-9\-\s()]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (cleaned.length < 3 || cleaned.length > 44) return null;
-    const words = cleaned.split(' ').filter(Boolean);
-    if (words.length === 0 || words.length > 4) return null;
-    if (words.every((w) => STOP_WORDS.has(w.toLowerCase()) || w.length <= 2)) return null;
-    if (STOP_WORDS.has(cleaned.toLowerCase())) return null;
-    if (/^\d+$/.test(cleaned)) return null;
-    if (
-      /^(table of contents|subject index|page \d+|lexicon|active|during|when|after|before|because|effective|empirical|modern|crucially|repeated|passive|combining|across|unlike|within|providing|acknowledgements|preface|copyright|edition)$/i.test(
-        cleaned
-      )
-    ) {
-      return null;
-    }
-
-    const key = cleaned.toLowerCase();
-    const occKey = `${docId}:${page}:${paragraphId}`;
-    const existing = termMap.get(key);
-    if (existing) {
-      existing.count += 1;
-      if (!existing.pages.has(occKey)) {
-        existing.pages.set(occKey, { docId, docTitle, page, paragraphId, bbox });
-      }
-    } else {
-      const pages = new Map<
-        string,
-        { docId: string; docTitle: string; page: number; paragraphId: string; bbox: NormalizedRect }
-      >();
-      pages.set(occKey, { docId, docTitle, page, paragraphId, bbox });
-      termMap.set(key, {
-        label: normalizeLabel(cleaned),
-        pages,
-        count: 1,
-      });
-    }
-    return key;
-  };
-
-  for (const doc of docs) {
-    for (const page of doc.pages) {
-      // Skip front-matter and unextracted stub pages so concept extraction stays fast & O(1) memory
-      if (page.isFrontMatter || page.paragraphs.length === 0) continue;
-
-      const pKey = `${doc.id}:${page.page}`;
-      const pageEntry = {
-        docId: doc.id,
-        page: page.page,
-        bbox: page.paragraphs[0]?.bbox ?? { x: 0.08, y: 0.12, w: 0.84, h: 0.2 },
-        terms: new Set<string>(),
-      };
-
-      const isTocOrIdx = page.paragraphs.some((p) =>
-        /^(table\s+of\s+contents|contents|subject\s+index|index)$/i.test(p.text.trim())
-      );
-
-      for (const para of page.paragraphs) {
-        if (para.text.length < 16) continue;
-        if (isTocOrIdx && /\.{3,}\s*\d+/.test(para.text)) continue;
-
-        const foundKeys = new Set<string>();
-
-        const acronymDefRegex =
-          /\b([A-Z][a-zA-Z0-9\-]+(?:\s+[A-Z][a-zA-Z0-9\-]+){0,3})\s*\(([A-Za-z0-9\-]{2,8})\)/g;
-        let match: RegExpExecArray | null;
-        while ((match = acronymDefRegex.exec(para.text)) !== null) {
-          const k = registerTerm(
-            `${match[1]} (${match[2]})`,
-            doc.id,
-            doc.title,
-            page.page,
-            para.id,
-            para.bbox
-          );
-          if (k) foundKeys.add(k);
-        }
-
-        const phraseRegex =
-          /\b([A-Z][a-zA-Z0-9\-]+(?:\s+(?:of|and|for)?\s*[A-Z][a-zA-Z0-9\-]+){1,2})\b/g;
-        while ((match = phraseRegex.exec(para.text)) !== null) {
-          const phrase = match[1].replace(/\s+(?:of|and|for)\s+$/i, '').trim();
-          const k = registerTerm(phrase, doc.id, doc.title, page.page, para.id, para.bbox);
-          if (k) foundKeys.add(k);
-        }
-
-        const tokenRegex = /\b([A-Z]{2,}(?:-\d+)?|[a-z]{1,3}[A-Z]{2,}|[A-Z][a-z]{6,})\b/g;
-        while ((match = tokenRegex.exec(para.text)) !== null) {
-          const k = registerTerm(match[1], doc.id, doc.title, page.page, para.id, para.bbox);
-          if (k) foundKeys.add(k);
-        }
-
-        if (para.isHeading && para.text.length <= 90) {
-          const cleanHeading = para.text.replace(/^\d+(\.\d+)*\.?\s*/, '').trim();
-          for (const part of cleanHeading.split(/\s+and\s+|:\s+/i)) {
-            const k = registerTerm(part, doc.id, doc.title, page.page, para.id, para.bbox);
-            if (k) foundKeys.add(k);
-          }
-        }
-
-        if (foundKeys.size > 0) {
-          const termArr = Array.from(foundKeys).slice(0, 18);
-          paragraphRecords.push({
-            docId: doc.id,
-            page: page.page,
-            bbox: para.bbox,
-            terms: termArr,
-          });
-          for (const t of termArr) {
-            if (pageEntry.terms.size < 24) pageEntry.terms.add(t);
-          }
-        }
-      }
-
-      if (pageEntry.terms.size > 0) {
-        pageRecords.set(pKey, pageEntry);
-      }
-    }
-  }
-
-  const allEntries = Array.from(termMap.entries()).filter(([, data]) => {
-    return data.label.includes(' ') || /[A-Z]{2,}/.test(data.label) || data.count >= 1;
-  });
-
-  allEntries.sort((a, b) => {
-    const scoreA = a[1].pages.size * 3 + a[1].count;
-    const scoreB = b[1].pages.size * 3 + b[1].count;
-    return scoreB - scoreA || a[1].label.localeCompare(b[1].label);
-  });
-
-  // Cap nodes & edges so 1,000+ page textbooks stay fast and compact in IndexedDB
-  const topEntries = allEntries.slice(0, 120);
-  const selectedIds = new Set(topEntries.map(([id]) => id));
-  const nodes: ConceptNode[] = topEntries.map(([id, data]) => {
-    const perPage = new Map<
-      string,
-      { docId: string; docTitle: string; page: number; paragraphId: string; bbox: NormalizedRect }
-    >();
-    for (const occ of data.pages.values()) {
-      const pk = `${occ.docId}:${occ.page}`;
-      if (!perPage.has(pk)) perPage.set(pk, occ);
-      if (perPage.size >= 30) break;
-    }
-    return {
-      id,
-      label: data.label,
-      weight: data.count,
-      pages: Array.from(perPage.values()).sort(
-        (a, b) => a.docTitle.localeCompare(b.docTitle) || a.page - b.page
-      ),
-    };
-  });
-
+  const termMap = new Map<string, RankedConceptBucket>();
   const edgeMap = new Map<string, ConceptEdge>();
+  let totalPages = 0;
 
   const addLink = (
     aRaw: string,
     bRaw: string,
-    deltaWeight: number,
     docId: string,
     page: number,
     bbox: NormalizedRect
   ) => {
-    if (aRaw === bRaw || !selectedIds.has(aRaw) || !selectedIds.has(bRaw)) return;
+    if (aRaw === bRaw) return;
     const [a, b] = aRaw < bRaw ? [aRaw, bRaw] : [bRaw, aRaw];
     const key = `${a}__${b}`;
     const existing = edgeMap.get(key);
     if (existing) {
-      existing.weight += deltaWeight;
+      existing.weight += 2;
       if (
-        existing.sharedPages.length < 16 &&
+        existing.sharedPages.length < 10 &&
         !existing.sharedPages.some((p) => p.docId === docId && p.page === page)
       ) {
         existing.sharedPages.push({ docId, page, bbox });
       }
-    } else {
+    } else if (edgeMap.size < 4500) {
       edgeMap.set(key, {
         source: a,
         target: b,
-        weight: deltaWeight,
+        weight: 2,
         sharedPages: [{ docId, page, bbox }],
       });
     }
   };
 
-  for (const pt of paragraphRecords) {
-    const active = pt.terms.filter((t) => selectedIds.has(t));
-    for (let i = 0; i < active.length; i++) {
-      for (let j = i + 1; j < active.length; j++) {
-        addLink(active[i], active[j], 2, pt.docId, pt.page, pt.bbox);
+  for (const doc of docs) {
+    for (const page of doc.pages) {
+      if (page.isFrontMatter || page.paragraphs.length === 0) continue;
+      const isTocOrIdx = page.paragraphs.some((p) =>
+        /^(table\s+of\s+contents|contents|subject\s+index|index)$/i.test(p.text.trim())
+      );
+      if (isTocOrIdx) continue;
+      totalPages += 1;
+
+      for (const para of page.paragraphs) {
+        if (para.text.length < 8) continue;
+        const candidates = extractParagraphCandidates(para);
+        const paraKeys = new Set<string>();
+
+        for (const cand of candidates) {
+          const key = canonicalConceptKey(cand.term);
+          if (!key) continue;
+          const occKey = `${doc.id}:${page.page}:${para.id}`;
+          const excerptScore =
+            (cand.isAcronymDef ? 5 : 0) +
+            (para.text.length >= 60 && para.text.length <= 420 ? 3 : 0) +
+            (!para.isHeading ? 2 : 0);
+
+          const existing = termMap.get(key);
+          if (existing) {
+            existing.count += 1;
+            if (cand.bonusHeading) existing.headingHits += 1;
+            if (cand.isAcronymDef) {
+              existing.acronymDef = true;
+              existing.label = formatConceptLabel(cand.term);
+            }
+            if (cand.isMidSentence) existing.midSentenceHits += 1;
+            if (!existing.pages.has(occKey) && existing.pages.size < 24) {
+              existing.pages.set(occKey, {
+                docId: doc.id,
+                docTitle: doc.title,
+                page: page.page,
+                paragraphId: para.id,
+                bbox: para.bbox,
+              });
+            }
+            if (!para.isHeading && excerptScore > existing.bestExcerptScore) {
+              existing.bestExcerptScore = excerptScore;
+              existing.bestExcerpt = makeConceptExcerpt(para.text, cand.term);
+            }
+          } else {
+            const pages = new Map<
+              string,
+              { docId: string; docTitle: string; page: number; paragraphId: string; bbox: NormalizedRect }
+            >();
+            pages.set(occKey, {
+              docId: doc.id,
+              docTitle: doc.title,
+              page: page.page,
+              paragraphId: para.id,
+              bbox: para.bbox,
+            });
+            termMap.set(key, {
+              label: formatConceptLabel(cand.term),
+              count: 1,
+              headingHits: cand.bonusHeading ? 1 : 0,
+              acronymDef: cand.isAcronymDef,
+              midSentenceHits: cand.isMidSentence ? 1 : 0,
+              bestExcerpt: para.isHeading ? '' : makeConceptExcerpt(para.text, cand.term),
+              bestExcerptScore: para.isHeading ? -1 : excerptScore,
+              pages,
+            });
+          }
+          paraKeys.add(key);
+        }
+
+        // Only link concepts that genuinely appear together in the SAME paragraph
+        const active = Array.from(paraKeys).slice(0, 10);
+        for (let i = 0; i < active.length; i++) {
+          for (let j = i + 1; j < active.length; j++) {
+            addLink(active[i], active[j], doc.id, page.page, para.bbox);
+          }
+        }
       }
     }
   }
 
-  for (const pRec of pageRecords.values()) {
-    const active = Array.from(pRec.terms).filter((t) => selectedIds.has(t));
-    for (let i = 0; i < active.length; i++) {
-      for (let j = i + 1; j < active.length; j++) {
-        addLink(active[i], active[j], 1, pRec.docId, pRec.page, pRec.bbox);
-      }
-    }
-  }
-
-  const edges = Array.from(edgeMap.values())
-    .sort((a, b) => b.weight - a.weight)
-    .slice(0, 240);
-
-  return { nodes, edges };
+  return finalizeConceptBuckets(termMap, edgeMap, totalPages);
 }
 
 /**
@@ -1401,17 +1598,8 @@ export async function parsePdfDocument(
 class StreamingConceptAccumulator {
   private docId: string;
   private docTitle: string;
-  private termMap = new Map<
-    string,
-    {
-      label: string;
-      count: number;
-      pages: Map<
-        number,
-        { docId: string; docTitle: string; page: number; paragraphId: string; bbox: NormalizedRect }
-      >;
-    }
-  >();
+  private totalPages = 0;
+  private termMap = new Map<string, RankedConceptBucket>();
   private edgeMap = new Map<string, ConceptEdge>();
 
   constructor(docId: string, docTitle: string) {
@@ -1419,94 +1607,21 @@ class StreamingConceptAccumulator {
     this.docTitle = docTitle;
   }
 
-  private normalizeLabel(raw: string): string {
-    return raw
-      .replace(/\s+/g, ' ')
-      .trim()
-      .split(' ')
-      .map((w) => {
-        if (w.length <= 4 && /[A-Z]{2,}/.test(w)) return w;
-        if (/^[a-z]+[A-Z]/.test(w)) return w;
-        return w[0] ? w[0].toUpperCase() + w.slice(1) : w;
-      })
-      .join(' ');
-  }
-
-  private registerTerm(
-    raw: string,
-    page: number,
-    paragraphId: string,
-    bbox: NormalizedRect
-  ): string | null {
-    const cleaned = raw
-      .replace(/^[\d.\s\-–—]+/, '')
-      .replace(/[^A-Za-z0-9\-\s()]/g, '')
-      .replace(/\s+/g, ' ')
-      .trim();
-
-    if (cleaned.length < 3 || cleaned.length > 44) return null;
-    const words = cleaned.split(' ').filter(Boolean);
-    if (words.length === 0 || words.length > 4) return null;
-    if (words.every((w) => STOP_WORDS.has(w.toLowerCase()) || w.length <= 2)) return null;
-    if (STOP_WORDS.has(cleaned.toLowerCase())) return null;
-    if (/^\d+$/.test(cleaned)) return null;
-    if (
-      /^(table of contents|subject index|page \d+|lexicon|active|during|when|after|before|because|effective|empirical|modern|crucially|repeated|passive|combining|across|unlike|within|providing|acknowledgements|preface|copyright|edition)$/i.test(
-        cleaned
-      )
-    ) {
-      return null;
-    }
-
-    const key = cleaned.toLowerCase();
-    const existing = this.termMap.get(key);
-    if (existing) {
-      existing.count += 1;
-      if (existing.pages.size < 30 && !existing.pages.has(page)) {
-        existing.pages.set(page, {
-          docId: this.docId,
-          docTitle: this.docTitle,
-          page,
-          paragraphId,
-          bbox,
-        });
-      }
-    } else {
-      const pages = new Map<
-        number,
-        { docId: string; docTitle: string; page: number; paragraphId: string; bbox: NormalizedRect }
-      >();
-      pages.set(page, {
-        docId: this.docId,
-        docTitle: this.docTitle,
-        page,
-        paragraphId,
-        bbox,
-      });
-      this.termMap.set(key, {
-        label: this.normalizeLabel(cleaned),
-        count: 1,
-        pages,
-      });
-    }
-    return key;
-  }
-
-  private addEdge(aRaw: string, bRaw: string, weight: number, page: number, bbox: NormalizedRect) {
+  private addEdge(aRaw: string, bRaw: string, page: number, bbox: NormalizedRect) {
     if (aRaw === bRaw) return;
     const [a, b] = aRaw < bRaw ? [aRaw, bRaw] : [bRaw, aRaw];
     const key = `${a}__${b}`;
     const existing = this.edgeMap.get(key);
     if (existing) {
-      existing.weight += weight;
-      if (existing.sharedPages.length < 16 && !existing.sharedPages.some((p) => p.page === page)) {
+      existing.weight += 2;
+      if (existing.sharedPages.length < 10 && !existing.sharedPages.some((p) => p.page === page)) {
         existing.sharedPages.push({ docId: this.docId, page, bbox });
       }
-    } else if (this.edgeMap.size < 6000) {
+    } else if (this.edgeMap.size < 4500) {
       this.edgeMap.set(key, {
         source: a,
         target: b,
-        weight,
+        weight: 2,
         sharedPages: [{ docId: this.docId, page, bbox }],
       });
     }
@@ -1519,93 +1634,99 @@ class StreamingConceptAccumulator {
     );
     if (isTocOrIdx) return;
 
-    const pageTerms = new Set<string>();
-    const pageBbox = page.paragraphs[0]?.bbox ?? { x: 0.08, y: 0.12, w: 0.84, h: 0.2 };
+    this.totalPages += 1;
 
     for (const para of page.paragraphs) {
-      if (para.text.length < 16) continue;
-      const paraTerms = new Set<string>();
+      if (para.text.length < 8) continue;
+      const candidates = extractParagraphCandidates(para);
+      const paraKeys = new Set<string>();
 
-      const acronymDefRegex =
-        /\b([A-Z][a-zA-Z0-9\-]+(?:\s+[A-Z][a-zA-Z0-9\-]+){0,3})\s*\(([A-Za-z0-9\-]{2,8})\)/g;
-      let match: RegExpExecArray | null;
-      while ((match = acronymDefRegex.exec(para.text)) !== null) {
-        const k = this.registerTerm(`${match[1]} (${match[2]})`, page.page, para.id, para.bbox);
-        if (k) paraTerms.add(k);
+      for (const cand of candidates) {
+        const key = canonicalConceptKey(cand.term);
+        if (!key) continue;
+        const occKey = `${this.docId}:${page.page}:${para.id}`;
+        const excerptScore =
+          (cand.isAcronymDef ? 5 : 0) +
+          (para.text.length >= 60 && para.text.length <= 420 ? 3 : 0) +
+          (!para.isHeading ? 2 : 0);
+
+        const existing = this.termMap.get(key);
+        if (existing) {
+          existing.count += 1;
+          if (cand.bonusHeading) existing.headingHits += 1;
+          if (cand.isAcronymDef) {
+            existing.acronymDef = true;
+            existing.label = formatConceptLabel(cand.term);
+          }
+          if (cand.isMidSentence) existing.midSentenceHits += 1;
+          if (!existing.pages.has(occKey) && existing.pages.size < 24) {
+            existing.pages.set(occKey, {
+              docId: this.docId,
+              docTitle: this.docTitle,
+              page: page.page,
+              paragraphId: para.id,
+              bbox: para.bbox,
+            });
+          }
+          if (!para.isHeading && excerptScore > existing.bestExcerptScore) {
+            existing.bestExcerptScore = excerptScore;
+            existing.bestExcerpt = makeConceptExcerpt(para.text, cand.term);
+          }
+        } else {
+          const pages = new Map<
+            string,
+            { docId: string; docTitle: string; page: number; paragraphId: string; bbox: NormalizedRect }
+          >();
+          pages.set(occKey, {
+            docId: this.docId,
+            docTitle: this.docTitle,
+            page: page.page,
+            paragraphId: para.id,
+            bbox: para.bbox,
+          });
+          this.termMap.set(key, {
+            label: formatConceptLabel(cand.term),
+            count: 1,
+            headingHits: cand.bonusHeading ? 1 : 0,
+            acronymDef: cand.isAcronymDef,
+            midSentenceHits: cand.isMidSentence ? 1 : 0,
+            bestExcerpt: para.isHeading ? '' : makeConceptExcerpt(para.text, cand.term),
+            bestExcerptScore: para.isHeading ? -1 : excerptScore,
+            pages,
+          });
+        }
+        paraKeys.add(key);
       }
 
-      const phraseRegex =
-        /\b([A-Z][a-zA-Z0-9\-]+(?:\s+(?:of|and|for)?\s*[A-Z][a-zA-Z0-9\-]+){1,2})\b/g;
-      while ((match = phraseRegex.exec(para.text)) !== null) {
-        const phrase = match[1].replace(/\s+(?:of|and|for)\s+$/i, '').trim();
-        const k = this.registerTerm(phrase, page.page, para.id, para.bbox);
-        if (k) paraTerms.add(k);
-      }
-
-      const tokenRegex = /\b([A-Z]{2,}(?:-\d+)?|[a-z]{1,3}[A-Z]{2,}|[A-Z][a-z]{6,})\b/g;
-      while ((match = tokenRegex.exec(para.text)) !== null) {
-        const k = this.registerTerm(match[1], page.page, para.id, para.bbox);
-        if (k) paraTerms.add(k);
-      }
-
-      if (para.isHeading && para.text.length <= 90) {
-        const cleanHeading = para.text.replace(/^\d+(\.\d+)*\.?\s*/, '').trim();
-        for (const part of cleanHeading.split(/\s+and\s+|:\s+/i)) {
-          const k = this.registerTerm(part, page.page, para.id, para.bbox);
-          if (k) paraTerms.add(k);
+      // Only link concepts that genuinely appear together in the SAME paragraph
+      const active = Array.from(paraKeys).slice(0, 10);
+      for (let i = 0; i < active.length; i++) {
+        for (let j = i + 1; j < active.length; j++) {
+          this.addEdge(active[i], active[j], page.page, para.bbox);
         }
       }
-
-      const arr = Array.from(paraTerms).slice(0, 12);
-      for (let i = 0; i < arr.length; i++) {
-        if (pageTerms.size < 18) pageTerms.add(arr[i]);
-        for (let j = i + 1; j < arr.length; j++) {
-          this.addEdge(arr[i], arr[j], 2, page.page, para.bbox);
-        }
-      }
     }
 
-    const pageArr = Array.from(pageTerms);
-    for (let i = 0; i < pageArr.length; i++) {
-      for (let j = i + 1; j < pageArr.length; j++) {
-        this.addEdge(pageArr[i], pageArr[j], 1, page.page, pageBbox);
-      }
+    // Periodically prune weak tail terms so RAM stays O(1) across 3,000+ pages
+    if (this.termMap.size > 4000) {
+      const rank = (d: RankedConceptBucket) =>
+        (d.acronymDef ? 10 : 0) +
+        d.headingHits * 6 +
+        d.pages.size * 2.5 +
+        Math.log2(1 + d.count) * 2;
+      const sorted = Array.from(this.termMap.entries()).sort((a, b) => rank(b[1]) - rank(a[1]));
+      this.termMap = new Map(sorted.slice(0, 1800));
     }
-
-    // Periodically prune singleton tail terms so RAM stays O(1) even across 3,000 pages
-    if (this.termMap.size > 4500) {
-      const sorted = Array.from(this.termMap.entries()).sort(
-        (a, b) => b[1].pages.size * 3 + b[1].count - (a[1].pages.size * 3 + a[1].count)
-      );
-      this.termMap = new Map(sorted.slice(0, 2200));
-    }
-    if (this.edgeMap.size > 5000) {
+    if (this.edgeMap.size > 4500) {
       const sortedEdges = Array.from(this.edgeMap.entries()).sort(
         (a, b) => b[1].weight - a[1].weight
       );
-      this.edgeMap = new Map(sortedEdges.slice(0, 2400));
+      this.edgeMap = new Map(sortedEdges.slice(0, 2000));
     }
   }
 
   toGraphData(): ConceptGraphData {
-    const entries = Array.from(this.termMap.entries()).sort((a, b) => {
-      const scoreA = a[1].pages.size * 3 + a[1].count;
-      const scoreB = b[1].pages.size * 3 + b[1].count;
-      return scoreB - scoreA || a[1].label.localeCompare(b[1].label);
-    });
-    const top = entries.slice(0, 120);
-    const keepIds = new Set(top.map(([id]) => id));
-    const nodes: ConceptNode[] = top.map(([id, data]) => ({
-      id,
-      label: data.label,
-      weight: data.count,
-      pages: Array.from(data.pages.values()).sort((a, b) => a.page - b.page),
-    }));
-    const edges = Array.from(this.edgeMap.values())
-      .filter((e) => keepIds.has(e.source) && keepIds.has(e.target))
-      .sort((a, b) => b.weight - a.weight)
-      .slice(0, 240);
-    return { nodes, edges };
+    return finalizeConceptBuckets(this.termMap, this.edgeMap, this.totalPages);
   }
 }
 

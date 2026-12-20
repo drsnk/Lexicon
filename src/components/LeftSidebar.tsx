@@ -15,11 +15,22 @@ import {
   Search,
   X,
   RotateCcw,
+  BookOpenCheck,
+  Plus,
+  LayoutGrid,
+  TextCursorInput,
+  Image as ImageIcon,
+  ScanEye,
+  Minus,
+  ChevronsUp,
+  EyeOff as HideIcon,
+  GraduationCap,
+  Focus,
 } from 'lucide-react';
-import JSZip from 'jszip';
 import {
   formatIntervalLabel,
   getStudyPageInfo,
+  toggleCustomTag,
   type CitationRef,
   type FlashcardRecord,
   type FlashcardType,
@@ -31,12 +42,18 @@ import {
 } from '../db/schema';
 import {
   extractClozeAnswers,
+  getCardTargetIndices,
+  getOcclusionBuckets,
+  normalizeOcclusionGroups,
+  OCCLUSION_MODE_OPTIONS,
   tokenizeForTapCloze,
   toggleTokenClozeAt,
   wrapSelectionAsCloze,
   type ComposerCardType,
   type FlashcardDraft,
 } from '../utils/flashcardUtils';
+import { ClozeText, OcclusionImage } from './OcclusionImage';
+import { TagEditor } from './TagEditor';
 
 export type FlashcardPanelTab = 'review' | 'create';
 type CardFilterType = 'all' | 'qa' | 'cloze' | 'image' | 'image-occlusion';
@@ -63,6 +80,12 @@ interface LeftSidebarProps {
   onRateFlashcard: (cardId: string, rating: SrsRating) => void;
   onDeleteFlashcard: (cardId: string) => void;
   onJumpToCitation: (citation: CitationRef) => void;
+  onOpenStudyMode?: () => void;
+  onIsolateOcclusionCard?: (cardId: string) => void;
+  onSplitOcclusionCard?: (cardId: string) => void;
+  onToggleCardTag?: (cardId: string, tag: string) => void;
+  workspaceTags?: string[];
+  shortcutsPaused?: boolean;
 }
 
 const CARD_TYPE_LABELS: Record<FlashcardType, string> = {
@@ -73,15 +96,17 @@ const CARD_TYPE_LABELS: Record<FlashcardType, string> = {
   table: 'Table',
 };
 
-const SHORT_TYPE_LABELS: Record<FlashcardType, string> = {
-  qa: 'Q&A',
-  cloze: 'Cloze',
-  image: 'Img',
-  'image-occlusion': 'Occl',
-  table: 'Tbl',
+const CardTypeIcon: React.FC<{ type: FlashcardType; className?: string }> = ({
+  type,
+  className = 'w-3 h-3',
+}) => {
+  if (type === 'cloze') return <TextCursorInput className={className} />;
+  if (type === 'image') return <ImageIcon className={className} />;
+  if (type === 'image-occlusion') return <ScanEye className={className} />;
+  return <FlipHorizontal2 className={className} />;
 };
 
-export const LeftSidebar: React.FC<LeftSidebarProps> = ({
+const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
   width,
   aiEnabled,
   doc,
@@ -103,9 +128,16 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   onRateFlashcard,
   onDeleteFlashcard,
   onJumpToCitation,
+  onOpenStudyMode,
+  onIsolateOcclusionCard,
+  onSplitOcclusionCard,
+  onToggleCardTag,
+  workspaceTags = [],
+  shortcutsPaused = false,
 }) => {
   // Review state
   const [typeFilter, setTypeFilter] = useState<CardFilterType>('all');
+  const [cardTagFilter, setCardTagFilter] = useState<string>('all');
   const [deckSearch, setDeckSearch] = useState('');
   const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
   const [practiceAhead, setPracticeAhead] = useState(false);
@@ -120,9 +152,48 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
   const inlineOccStartRef = useRef<{ x: number; y: number } | null>(null);
   const [inlineOccDrag, setInlineOccDrag] = useState<NormalizedRect | null>(null);
   const [inlineOccPeek, setInlineOccPeek] = useState(false);
+  const [selectedInlineMaskIdx, setSelectedInlineMaskIdx] = useState<number | null>(null);
+  const [peekOtherMasks, setPeekOtherMasks] = useState(false);
   const [clozeHint, setClozeHint] = useState<string | null>(null);
 
   const now = Date.now();
+
+  const availableTags = useMemo(() => {
+    const map = new Map<string, string>();
+    const add = (raw: string) => {
+      const clean = raw.trim();
+      if (!clean) return;
+      const key = clean.toLowerCase();
+      if (!map.has(key)) map.set(key, clean);
+    };
+    for (const c of flashcards) {
+      for (const t of c.tags ?? []) add(t);
+    }
+    for (const t of workspaceTags) add(t);
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [flashcards, workspaceTags]);
+
+  const cardTagOptions = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const c of flashcards) {
+      for (const t of c.tags ?? []) {
+        const clean = t.trim();
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (!map.has(key)) map.set(key, clean);
+      }
+    }
+    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
+  }, [flashcards]);
+
+  useEffect(() => {
+    if (
+      cardTagFilter !== 'all' &&
+      !cardTagOptions.some((t) => t.toLowerCase() === cardTagFilter.toLowerCase())
+    ) {
+      setCardTagFilter('all');
+    }
+  }, [cardTagFilter, cardTagOptions]);
 
   const filteredCards = useMemo(() => {
     const q = deckSearch.trim().toLowerCase();
@@ -134,13 +205,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           return false;
         }
       }
+      if (cardTagFilter !== 'all') {
+        const match = (c.tags ?? []).some(
+          (t) => t.trim().toLowerCase() === cardTagFilter.toLowerCase()
+        );
+        if (!match) return false;
+      }
       if (q) {
-        const hay = `${c.front} ${c.back} ${c.sourceQuote}`.toLowerCase();
+        const tagsStr = (c.tags ?? []).join(' ');
+        const hay = `${c.front} ${c.back} ${c.sourceQuote} ${tagsStr}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [flashcards, typeFilter, deckSearch]);
+  }, [flashcards, typeFilter, cardTagFilter, deckSearch]);
 
   const dueCards = useMemo(
     () => filteredCards.filter((c) => c.dueDate <= now),
@@ -166,6 +244,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     setCardRevealed(false);
     setRevealedMasks(new Set());
     setRevealedClozes(new Set());
+    setPeekOtherMasks(false);
   };
 
   useEffect(() => {
@@ -174,7 +253,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
   // Keyboard shortcuts during Review (Space to reveal, 1-4 to rate)
   useEffect(() => {
-    if (activeTab !== 'review' || !activeCard) return;
+    if (shortcutsPaused || activeTab !== 'review' || !activeCard) return;
     const handleKey = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (
@@ -198,56 +277,25 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [activeTab, activeCard, cardRevealed, onRateFlashcard]);
+  }, [shortcutsPaused, activeTab, activeCard, cardRevealed, onRateFlashcard]);
 
   const totalSelections = highlights.length + focusPins.length;
 
-  const renderClozeProse = (front: string, revealedAll: boolean) => {
-    const parts = front.split(/(\{\{c\d+::[^}]+\}\})/g);
-    let clozeSeq = 0;
-    return parts.map((part, idx) => {
-      const m = part.match(/^\{\{c\d+::([^}]+)\}\}$/);
-      if (!m) return <React.Fragment key={idx}>{part}</React.Fragment>;
-      const blankIdx = clozeSeq++;
-      const isShown = revealedAll || revealedClozes.has(blankIdx);
-      if (isShown) {
-        return (
-          <button
-            key={idx}
-            type="button"
-            onClick={() => {
-              if (revealedAll) return;
-              setRevealedClozes((prev) => {
-                const next = new Set(prev);
-                next.delete(blankIdx);
-                return next;
-              });
-            }}
-            className="inline px-1 mx-0.5 font-semibold bg-metro-accent-soft text-metro-accent border-b border-metro-accent rounded-[1px] cursor-pointer"
-          >
-            {m[1]}
-          </button>
-        );
+  const renderClozeProse = (front: string, revealedAll: boolean) => (
+    <ClozeText
+      front={front}
+      revealedAll={revealedAll}
+      revealedClozes={revealedClozes}
+      onToggleCloze={(blankIdx) =>
+        setRevealedClozes((prev) => {
+          const next = new Set(prev);
+          if (next.has(blankIdx)) next.delete(blankIdx);
+          else next.add(blankIdx);
+          return next;
+        })
       }
-      return (
-        <button
-          key={idx}
-          type="button"
-          onClick={() =>
-            setRevealedClozes((prev) => {
-              const next = new Set(prev);
-              next.add(blankIdx);
-              return next;
-            })
-          }
-          title="Tap to reveal this blank"
-          className="inline px-1.5 mx-0.5 font-mono text-[11px] bg-metro-surface-alt border border-metro-accent text-metro-accent hover:bg-metro-accent hover:text-metro-accent-ink rounded-[2px] cursor-pointer"
-        >
-          [...]
-        </button>
-      );
-    });
-  };
+    />
+  );
 
   // Inline Occlusion Mask Drawing inside the Create Tab
   const handleInlineOccDown = (e: React.PointerEvent) => {
@@ -282,10 +330,17 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     const rect = inlineOccDrag;
     inlineOccStartRef.current = null;
     setInlineOccDrag(null);
-    if (rect && rect.w > 0.03 && rect.h > 0.03) {
+    if (rect && rect.w > 0.012 && rect.h > 0.012) {
+      const nextIdx = draft.occlusionRects.length;
+      setSelectedInlineMaskIdx(nextIdx);
       onChangeDraft({
         ...draft,
         occlusionRects: [...draft.occlusionRects, rect],
+        occlusionLabels: [...(draft.occlusionLabels ?? []), ''],
+        occlusionGroups: [
+          ...normalizeOcclusionGroups(draft.occlusionRects.length, draft.occlusionGroups),
+          Math.max(0, ...(draft.occlusionGroups ?? [])) + 1,
+        ],
       });
     }
   };
@@ -349,6 +404,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
   const handleExportApkg = async () => {
     if (flashcards.length === 0) return;
+    const { default: JSZip } = await import('jszip');
     const zip = new JSZip();
     const deckTitle = doc ? `Lexicon - ${doc.title}` : 'Lexicon Deck';
     const mediaMap: Record<string, string> = {};
@@ -390,6 +446,9 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             imageSide: c.imageSide ?? 'front',
             sourceQuote: c.sourceQuote,
             occlusionRects: c.occlusionRects ?? [],
+            occlusionMode: c.occlusionMode,
+            occlusionTargetIndex: c.occlusionTargetIndex,
+            occlusionLabels: c.occlusionLabels,
             intervalDays: c.interval,
             easeFactor: c.easeFactor,
             repetitions: c.repetitions,
@@ -417,56 +476,22 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     url: string,
     isOcclusion: boolean
   ) => (
-    <div className="border border-metro-border bg-metro-surface-alt p-1.5 flex items-center justify-center rounded-[2px]">
-      <div className="relative inline-block bg-white border border-metro-border leading-none">
-        <img
-          src={url}
-          alt={card.front || 'Flashcard figure'}
-          className="block max-w-full max-h-56 w-auto h-auto"
-        />
-        {isOcclusion &&
-          (card.occlusionRects ?? []).map((mask, idx) => {
-            const isUncovered = cardRevealed || revealedMasks.has(idx);
-            return (
-              <button
-                key={idx}
-                type="button"
-                onClick={() => {
-                  setRevealedMasks((prev) => {
-                    const next = new Set(prev);
-                    if (next.has(idx)) next.delete(idx);
-                    else next.add(idx);
-                    return next;
-                  });
-                }}
-                title={
-                  isUncovered
-                    ? `Mask #${idx + 1} uncovered — tap to hide`
-                    : `Tap to uncover mask #${idx + 1}`
-                }
-                style={{
-                  left: `${mask.x * 100}%`,
-                  top: `${mask.y * 100}%`,
-                  width: `${mask.w * 100}%`,
-                  height: `${mask.h * 100}%`,
-                }}
-                className={`absolute flex items-center justify-center gap-0.5 text-[9px] font-mono font-bold cursor-pointer ${
-                  isUncovered
-                    ? 'bg-transparent border-2 border-dashed border-metro-success text-metro-success'
-                    : 'bg-metro-accent border border-white text-white'
-                }`}
-              >
-                {!isUncovered && (
-                  <>
-                    <Eye className="w-2.5 h-2.5 shrink-0" />
-                    <span>#{idx + 1}</span>
-                  </>
-                )}
-              </button>
-            );
-          })}
-      </div>
-    </div>
+    <OcclusionImage
+      card={card}
+      url={url}
+      isOcclusion={isOcclusion}
+      cardRevealed={cardRevealed}
+      revealedMasks={revealedMasks}
+      peekOtherMasks={peekOtherMasks}
+      onToggleMask={(idx) =>
+        setRevealedMasks((prev) => {
+          const next = new Set(prev);
+          if (next.has(idx)) next.delete(idx);
+          else next.add(idx);
+          return next;
+        })
+      }
+    />
   );
 
   return (
@@ -475,68 +500,91 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
       style={{ width: `${width}px` }}
       className="h-full shrink-0 bg-metro-surface flex flex-col overflow-hidden select-none"
     >
-      {/* Clean Flashcards Header */}
-      <div className="h-10 px-3 shrink-0 border-b border-metro-border bg-metro-bg flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2 min-w-0">
+      {/* Minimal Flashcards Header */}
+      <div className="h-10 px-2.5 shrink-0 border-b border-metro-border bg-metro-bg flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2 min-w-0" title={`Flashcards: ${allDueCount} due, ${flashcards.length} total`}>
           <Layers className="w-3.5 h-3.5 text-metro-accent shrink-0" />
-          <span className="text-xs font-bold tracking-tight text-metro-ink whitespace-nowrap">
-            Flashcards
+          <span className="text-[11px] font-mono tabular-nums text-metro-ink font-semibold">
+            {allDueCount}
           </span>
-          <span className="text-[11px] font-mono tabular-nums text-metro-muted truncate">
-            {allDueCount} due · {flashcards.length}
+          <span className="text-[11px] font-mono tabular-nums text-metro-muted">
+            / {flashcards.length}
           </span>
         </div>
 
-        <button
-          type="button"
-          data-ui-id="btn-export-apkg"
-          disabled={flashcards.length === 0}
-          onClick={handleExportApkg}
-          title="Export deck as Anki .apkg"
-          className="h-6 px-2 border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt text-[11px] font-medium flex items-center gap-1 rounded-[2px] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-40"
-        >
-          <Download className="w-3 h-3" />
-          <span>.apkg</span>
-        </button>
+        <div className="flex items-center gap-1 shrink-0">
+          {onOpenStudyMode && (
+            <button
+              type="button"
+              data-ui-id="btn-sidebar-study-mode"
+              onClick={onOpenStudyMode}
+              title="Study Mode (Mix decks)"
+              aria-label="Open cross-deck Study Mode"
+              className="h-7 w-7 border border-metro-border bg-metro-surface text-metro-accent hover:bg-metro-accent-soft flex items-center justify-center rounded-[2px] shrink-0 cursor-pointer"
+            >
+              <GraduationCap className="w-3.5 h-3.5" />
+            </button>
+          )}
+          <button
+            type="button"
+            data-ui-id="btn-export-apkg"
+            disabled={flashcards.length === 0}
+            onClick={handleExportApkg}
+            title="Export deck (.apkg)"
+            aria-label="Export deck as Anki .apkg"
+            className="h-7 w-7 border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt flex items-center justify-center rounded-[2px] shrink-0 cursor-pointer disabled:opacity-35"
+          >
+            <Download className="w-3.5 h-3.5" />
+          </button>
+        </div>
       </div>
 
-      {/* Review | Create Primary Segmented Switch */}
-      <div className="p-2.5 border-b border-metro-border bg-metro-surface space-y-2 shrink-0">
+      {/* Review | Create Icon-First Switch */}
+      <div className="px-2.5 py-2 border-b border-metro-border bg-metro-surface space-y-2 shrink-0">
         <div
           role="tablist"
           aria-label="Flashcards mode"
-          className="grid grid-cols-2 border border-metro-border bg-metro-bg rounded-[2px]"
+          className="grid grid-cols-2 border border-metro-border bg-metro-bg rounded-[2px] overflow-hidden"
         >
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'review'}
             onClick={() => onChangeTab('review')}
-            className={`h-7 text-xs font-semibold cursor-pointer whitespace-nowrap ${
+            title={`Review (${allDueCount} due)`}
+            aria-label={`Review (${allDueCount} due)`}
+            className={`h-7 text-[11px] font-mono font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
               activeTab === 'review'
                 ? 'bg-metro-accent text-metro-accent-ink'
                 : 'text-metro-muted hover:text-metro-ink'
             }`}
           >
-            Review ({allDueCount})
+            <BookOpenCheck className="w-3.5 h-3.5 shrink-0" />
+            <span className="tabular-nums">{allDueCount}</span>
           </button>
           <button
             type="button"
             role="tab"
             aria-selected={activeTab === 'create'}
             onClick={() => onChangeTab('create')}
-            className={`h-7 text-xs font-semibold border-l border-metro-border cursor-pointer whitespace-nowrap ${
+            title={draft.editingCardId ? 'Edit card' : 'Create card'}
+            aria-label={draft.editingCardId ? 'Edit card' : 'Create card'}
+            className={`h-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
               activeTab === 'create'
                 ? 'bg-metro-accent text-metro-accent-ink'
                 : 'text-metro-muted hover:text-metro-ink'
             }`}
           >
-            {draft.editingCardId ? 'Edit Card' : 'Create'}
+            {draft.editingCardId ? (
+              <Pencil className="w-3.5 h-3.5 shrink-0" />
+            ) : (
+              <Plus className="w-4 h-4 shrink-0" />
+            )}
           </button>
         </div>
 
         {deckNotice && (
-          <div className="px-2 py-1.5 border border-metro-accent bg-metro-accent-soft text-[11px] text-metro-ink rounded-[2px]">
+          <div className="px-2 py-1 border border-metro-accent bg-metro-accent-soft text-[11px] text-metro-ink rounded-[2px]">
             {deckNotice}
           </div>
         )}
@@ -548,90 +596,174 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
           data-ui-id="panel-flashcards-review"
           className="flex-1 overflow-y-auto p-3 flex flex-col gap-3 bg-metro-bg"
         >
-          {/* Card Type Filter Bar */}
+          {/* Icon-Only Card Type Filter Bar */}
           {flashcards.length > 0 && (
-            <div className="grid grid-cols-5 border border-metro-border bg-metro-surface rounded-[2px] shrink-0">
+            <div className="grid grid-cols-5 border border-metro-border bg-metro-surface rounded-[2px] shrink-0 overflow-hidden">
               {(
                 [
-                  { id: 'all' as CardFilterType, label: 'All' },
-                  { id: 'qa' as CardFilterType, label: 'Q&A' },
-                  { id: 'cloze' as CardFilterType, label: 'Cloze' },
-                  { id: 'image' as CardFilterType, label: 'Image' },
-                  { id: 'image-occlusion' as CardFilterType, label: 'Occl' },
+                  { id: 'all' as CardFilterType, label: 'All cards', icon: LayoutGrid },
+                  { id: 'qa' as CardFilterType, label: 'Front / Back', icon: FlipHorizontal2 },
+                  { id: 'cloze' as CardFilterType, label: 'Cloze', icon: TextCursorInput },
+                  { id: 'image' as CardFilterType, label: 'Image', icon: ImageIcon },
+                  { id: 'image-occlusion' as CardFilterType, label: 'Occlusion', icon: ScanEye },
                 ] as const
-              ).map((item, idx) => (
-                <button
-                  key={item.id}
-                  type="button"
-                  onClick={() => {
-                    setTypeFilter(item.id);
-                    setSelectedReviewId(null);
-                  }}
-                  className={`h-6 text-[10px] font-medium cursor-pointer whitespace-nowrap ${
-                    idx > 0 ? 'border-l border-metro-border' : ''
-                  } ${
-                    typeFilter === item.id
-                      ? 'bg-metro-ink text-metro-bg font-semibold'
-                      : 'text-metro-muted hover:text-metro-ink'
-                  }`}
-                >
-                  {item.label}
-                </button>
-              ))}
+              ).map((item, idx) => {
+                const Icon = item.icon;
+                const active = typeFilter === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      setTypeFilter(item.id);
+                      setSelectedReviewId(null);
+                    }}
+                    title={item.label}
+                    aria-label={item.label}
+                    aria-pressed={active}
+                    className={`h-7 flex items-center justify-center cursor-pointer ${
+                      idx > 0 ? 'border-l border-metro-border' : ''
+                    } ${
+                      active
+                        ? 'bg-metro-ink text-metro-bg'
+                        : 'text-metro-muted hover:text-metro-ink'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Dynamic Custom Tag Filter Row (only shown when cards have tags) */}
+          {flashcards.length > 0 && cardTagOptions.length > 0 && (
+            <div className="flex items-center gap-1 flex-wrap shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  setCardTagFilter('all');
+                  setSelectedReviewId(null);
+                }}
+                aria-pressed={cardTagFilter === 'all'}
+                className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
+                  cardTagFilter === 'all'
+                    ? 'bg-metro-ink text-metro-bg border-metro-ink font-semibold'
+                    : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink'
+                }`}
+              >
+                All
+              </button>
+              {cardTagOptions.map((tag) => {
+                const active = cardTagFilter.toLowerCase() === tag.toLowerCase();
+                return (
+                  <button
+                    key={tag}
+                    type="button"
+                    onClick={() => {
+                      setCardTagFilter(active ? 'all' : tag);
+                      setSelectedReviewId(null);
+                    }}
+                    aria-pressed={active}
+                    className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
+                      active
+                        ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
+                        : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink hover:border-metro-accent'
+                    }`}
+                  >
+                    #{tag}
+                  </button>
+                );
+              })}
             </div>
           )}
 
           {/* Active Review Stage */}
           <div data-ui-id="srs-card-viewer" className="space-y-3">
             {flashcards.length === 0 ? (
-              <div className="border border-metro-border bg-metro-surface p-4 rounded-[2px] space-y-3 text-xs text-metro-muted">
-                <p className="font-semibold text-metro-ink">No flashcards yet</p>
-                <p className="leading-relaxed">
-                  Select any text on the PDF to tap <strong className="text-metro-ink">Front</strong>,{' '}
-                  <strong className="text-metro-ink">Back</strong>, or{' '}
-                  <strong className="text-metro-ink">Cloze</strong>, or use{' '}
-                  <strong className="text-metro-ink">Snip</strong> in the toolbar for Image and Occlusion cards.
-                </p>
+              <div className="border border-dashed border-metro-border bg-metro-surface py-8 px-4 rounded-[2px] flex flex-col items-center gap-3 text-metro-muted">
+                <Layers className="w-6 h-6 opacity-40" />
                 <button
                   type="button"
                   onClick={() => onChangeTab('create')}
-                  className="w-full h-8 border border-metro-accent bg-metro-accent text-metro-accent-ink text-xs font-semibold rounded-[2px] cursor-pointer"
+                  title="Create flashcard"
+                  aria-label="Create flashcard"
+                  className="h-8 w-8 border border-metro-accent bg-metro-accent text-metro-accent-ink rounded-[2px] flex items-center justify-center cursor-pointer"
                 >
-                  Create First Flashcard
+                  <Plus className="w-4 h-4" />
                 </button>
               </div>
             ) : !activeCard ? (
-              <div className="border border-metro-border bg-metro-surface p-4 rounded-[2px] space-y-2.5 text-xs text-metro-muted">
-                <p className="font-semibold text-metro-ink">
-                  {filteredCards.length === 0
-                    ? 'No cards match this filter'
-                    : 'All caught up for now'}
-                </p>
-                <p className="leading-relaxed">
-                  {filteredCards.length === 0
-                    ? 'Switch back to All or create a new card of this type.'
-                    : `You have reviewed all due cards in this view (${filteredCards.length} total).`}
-                </p>
+              <div className="border border-metro-border bg-metro-surface py-7 px-4 rounded-[2px] flex flex-col items-center gap-2.5 text-metro-muted">
+                <Check className="w-5 h-5 text-metro-success" />
+                <span className="text-[11px] font-mono tabular-nums">
+                  {filteredCards.length}
+                </span>
                 {filteredCards.length > 0 && (
                   <button
                     type="button"
                     onClick={() => setPracticeAhead(true)}
-                    className="w-full h-8 border border-metro-ink bg-metro-bg text-metro-ink hover:bg-metro-surface-alt text-xs font-semibold rounded-[2px] flex items-center justify-center gap-1.5 cursor-pointer"
+                    title="Practice ahead"
+                    aria-label="Practice ahead"
+                    className="h-8 px-3 border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
-                    <span>Practice Ahead</span>
                   </button>
                 )}
               </div>
             ) : (
               <>
                 <div className="border border-metro-border bg-metro-surface rounded-[2px] overflow-hidden">
-                  {/* Card Meta Row (Zero-pill clean text + circular page dot) */}
-                  <div className="px-3 py-1.5 bg-metro-bg border-b border-metro-border flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-metro-muted">
-                    <span className="truncate">
-                      {CARD_TYPE_LABELS[activeCard.type]} · EF {activeCard.easeFactor.toFixed(2)}
+                  {/* Card Meta Row */}
+                  <div className="px-2.5 py-1.5 bg-metro-bg border-b border-metro-border flex items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-metro-muted">
+                    <span className="flex items-center gap-1.5 truncate" title={CARD_TYPE_LABELS[activeCard.type]}>
+                      <CardTypeIcon type={activeCard.type} className="w-3 h-3 text-metro-accent shrink-0" />
+                      {activeCard.type === 'image-occlusion' &&
+                        (activeCard.occlusionRects?.length ?? 0) > 0 &&
+                        (() => {
+                          const targets = getCardTargetIndices(activeCard);
+                          const total = activeCard.occlusionRects!.length;
+                          if (targets.length === 1 && total > 1) return `${targets[0] + 1}/${total}`;
+                          if (targets.length > 1 && targets.length < total) return `${targets.length}/${total}`;
+                          return total > 1 ? `×${total}` : null;
+                        })()}
+                      <span>{activeCard.easeFactor.toFixed(2)}</span>
                     </span>
                     <div className="flex items-center gap-1 shrink-0">
+                      {activeCard.type === 'image-occlusion' &&
+                        (activeCard.occlusionRects?.length ?? 0) > 1 &&
+                        activeCard.occlusionMode === 'hide-all-guess-one' &&
+                        getCardTargetIndices(activeCard).length > 0 &&
+                        getCardTargetIndices(activeCard).length < activeCard.occlusionRects!.length &&
+                        onIsolateOcclusionCard && (
+                          <button
+                            type="button"
+                            onClick={() => onIsolateOcclusionCard(activeCard.id)}
+                            title="Isolate target mask (remove sibling covers)"
+                            aria-label="Isolate target mask"
+                            className="text-metro-muted hover:text-metro-accent cursor-pointer p-1"
+                          >
+                            <Focus className="w-3 h-3" />
+                          </button>
+                        )}
+                      {activeCard.type === 'image-occlusion' &&
+                        (activeCard.occlusionRects?.length ?? 0) > 1 &&
+                        activeCard.occlusionMode === 'all-at-once' &&
+                        onSplitOcclusionCard && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSplitOcclusionCard(activeCard.id);
+                              setSelectedReviewId(null);
+                              resetRevealState();
+                            }}
+                            title="Split into individual cards"
+                            aria-label="Split occlusion card"
+                            className="text-metro-muted hover:text-metro-accent cursor-pointer p-1"
+                          >
+                            <Scissors className="w-3 h-3" />
+                          </button>
+                        )}
                       <button
                         type="button"
                         onClick={() => {
@@ -696,15 +828,39 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
                     {/* Reveal Trigger OR Revealed Back */}
                     {!cardRevealed ? (
-                      <button
-                        type="button"
-                        onClick={() => setCardRevealed(true)}
-                        className="w-full h-8 border border-metro-ink bg-metro-surface text-metro-ink hover:bg-metro-surface-alt text-xs font-semibold rounded-[2px] cursor-pointer"
-                      >
-                        {activeCard.type === 'image-occlusion'
-                          ? 'Reveal All Masks'
-                          : 'Show Answer'}
-                      </button>
+                      <div className="flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => setCardRevealed(true)}
+                          title="Show answer (Space)"
+                          aria-label="Show answer"
+                          className="flex-1 h-8 border border-metro-ink bg-metro-surface text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
+                        >
+                          <Eye className="w-4 h-4" />
+                        </button>
+                        {activeCard.type === 'image-occlusion' &&
+                          activeCard.occlusionMode === 'hide-all-guess-one' &&
+                          getCardTargetIndices(activeCard).length > 0 &&
+                          (activeCard.occlusionRects?.length ?? 0) > getCardTargetIndices(activeCard).length && (
+                            <button
+                              type="button"
+                              onClick={() => setPeekOtherMasks((v) => !v)}
+                              title={peekOtherMasks ? 'Hide other masks' : 'Peek other masks'}
+                              aria-label={peekOtherMasks ? 'Hide other masks' : 'Peek other masks'}
+                              className={`h-8 w-8 border rounded-[2px] flex items-center justify-center cursor-pointer shrink-0 ${
+                                peekOtherMasks
+                                  ? 'border-metro-accent bg-metro-accent-soft text-metro-accent'
+                                  : 'border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink'
+                              }`}
+                            >
+                              {peekOtherMasks ? (
+                                <HideIcon className="w-3.5 h-3.5" />
+                              ) : (
+                                <Layers className="w-3.5 h-3.5" />
+                              )}
+                            </button>
+                          )}
+                      </div>
                     ) : (
                       <div className="pt-3 border-t border-metro-border space-y-2.5">
                         {/* Back Image (if Image card set to Back, or Q&A with backImageDataUrl) */}
@@ -729,36 +885,52 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                           )}
                       </div>
                     )}
+
+                    {onToggleCardTag && (
+                      <div className="pt-2 border-t border-metro-border">
+                        <TagEditor
+                          tags={activeCard.tags ?? []}
+                          availableTags={availableTags}
+                          onToggleTag={(tag) => onToggleCardTag(activeCard.id, tag)}
+                          compact
+                        />
+                      </div>
+                    )}
                   </div>
                 </div>
 
-                {/* SM-2 Rating Controls */}
+                {/* SM-2 Rating Controls (Icon + Interval + Keycap tooltip) */}
                 <div data-ui-id="srs-rating-buttons" className="grid grid-cols-4 gap-1">
                   {(
                     [
-                      { rating: 0 as SrsRating, label: 'Again', tone: 'text-metro-danger' },
-                      { rating: 1 as SrsRating, label: 'Hard', tone: 'text-metro-warn' },
-                      { rating: 2 as SrsRating, label: 'Good', tone: 'text-metro-accent' },
-                      { rating: 3 as SrsRating, label: 'Easy', tone: 'text-metro-success' },
+                      { rating: 0 as SrsRating, label: 'Again (1)', icon: RotateCcw, tone: 'text-metro-danger' },
+                      { rating: 1 as SrsRating, label: 'Hard (2)', icon: Minus, tone: 'text-metro-warn' },
+                      { rating: 2 as SrsRating, label: 'Good (3)', icon: Check, tone: 'text-metro-accent' },
+                      { rating: 3 as SrsRating, label: 'Easy (4)', icon: ChevronsUp, tone: 'text-metro-success' },
                     ] as const
-                  ).map((btn) => (
-                    <button
-                      key={btn.rating}
-                      type="button"
-                      disabled={!cardRevealed}
-                      onClick={() => {
-                        onRateFlashcard(activeCard.id, btn.rating);
-                        setSelectedReviewId(null);
-                        resetRevealState();
-                      }}
-                      className="py-1.5 px-1 border border-metro-border bg-metro-surface hover:bg-metro-surface-alt rounded-[2px] flex flex-col items-center cursor-pointer disabled:opacity-40"
-                    >
-                      <span className={`text-[11px] font-semibold ${btn.tone}`}>{btn.label}</span>
-                      <span className="text-[10px] font-mono tabular-nums text-metro-muted">
-                        {formatIntervalLabel(activeCard, btn.rating)}
-                      </span>
-                    </button>
-                  ))}
+                  ).map((btn) => {
+                    const Icon = btn.icon;
+                    return (
+                      <button
+                        key={btn.rating}
+                        type="button"
+                        disabled={!cardRevealed}
+                        title={btn.label}
+                        aria-label={btn.label}
+                        onClick={() => {
+                          onRateFlashcard(activeCard.id, btn.rating);
+                          setSelectedReviewId(null);
+                          resetRevealState();
+                        }}
+                        className="py-1.5 px-1 border border-metro-border bg-metro-surface hover:bg-metro-surface-alt rounded-[2px] flex flex-col items-center gap-0.5 cursor-pointer disabled:opacity-35"
+                      >
+                        <Icon className={`w-3.5 h-3.5 ${btn.tone}`} />
+                        <span className="text-[10px] font-mono tabular-nums text-metro-muted">
+                          {formatIntervalLabel(activeCard, btn.rating)}
+                        </span>
+                      </button>
+                    );
+                  })}
                 </div>
               </>
             )}
@@ -766,20 +938,21 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
           {/* Deck Browser List */}
           {flashcards.length > 0 && (
-            <div className="border-t border-metro-border pt-3 space-y-2">
+            <div className="border-t border-metro-border pt-2.5 space-y-2">
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-semibold text-metro-muted">
-                  Deck · {filteredCards.length} card{filteredCards.length === 1 ? '' : 's'}
+                <span className="text-[11px] font-mono tabular-nums text-metro-muted">
+                  {filteredCards.length}
                 </span>
                 {aiEnabled && totalSelections > 0 && (
                   <button
                     type="button"
                     disabled={generatingDeck}
                     onClick={onGenerateAiCloze}
-                    className="text-[11px] font-medium text-metro-accent hover:underline flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                    title="Generate AI cloze cards from marks"
+                    aria-label="Generate AI cloze cards from marks"
+                    className="h-6 w-6 flex items-center justify-center border border-metro-border bg-metro-surface text-metro-accent hover:border-metro-accent rounded-[2px] cursor-pointer disabled:opacity-40"
                   >
-                    <Sparkles className="w-3 h-3" />
-                    <span>{generatingDeck ? 'Generating...' : 'AI from Marks'}</span>
+                    <Sparkles className={`w-3 h-3 ${generatingDeck ? 'animate-pulse' : ''}`} />
                   </button>
                 )}
               </div>
@@ -791,7 +964,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                     type="text"
                     value={deckSearch}
                     onChange={(e) => setDeckSearch(e.target.value)}
-                    placeholder="Search cards..."
+                    placeholder="Search..."
+                    aria-label="Search flashcards"
                     className="w-full h-7 pl-6 pr-6 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
                   />
                   {deckSearch && (
@@ -814,7 +988,7 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   const previewText =
                     c.type === 'cloze'
                       ? c.front.replace(/\{\{c\d+::([^}]+)\}\}/g, '$1')
-                      : c.front || c.back || 'Untitled card';
+                      : c.front || c.back || 'Untitled';
                   return (
                     <div
                       key={c.id}
@@ -823,25 +997,33 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         setPracticeAhead(true);
                         resetRevealState();
                       }}
-                      className={`px-2.5 py-2 flex items-center justify-between gap-2 text-[11px] cursor-pointer ${
+                      className={`px-2 py-1.5 flex items-center justify-between gap-2 text-[11px] cursor-pointer ${
                         isCurrent
                           ? 'bg-metro-accent-soft/50 text-metro-ink'
                           : 'bg-metro-bg hover:bg-metro-surface text-metro-ink'
                       }`}
                     >
                       <div className="flex items-center gap-2 min-w-0 flex-1">
-                        {c.imageDataUrl && (
+                        {c.imageDataUrl ? (
                           <img
                             src={c.imageDataUrl}
                             alt=""
                             className="w-6 h-6 object-cover border border-metro-border rounded-[1px] shrink-0 bg-white"
                           />
+                        ) : (
+                          <CardTypeIcon type={c.type} className="w-3 h-3 text-metro-muted shrink-0" />
                         )}
                         <div className="min-w-0 flex-1">
                           <div className="truncate font-medium text-metro-ink">{previewText}</div>
-                          <div className="text-[10px] font-mono text-metro-muted truncate">
-                            {SHORT_TYPE_LABELS[c.type]}
-                            {c.dueDate <= now ? ' · Due' : ` · ${c.interval}d`}
+                          <div className="text-[10px] font-mono tabular-nums text-metro-muted flex items-center gap-1.5">
+                            {c.dueDate <= now ? (
+                              <span
+                                className="inline-block w-1.5 h-1.5 rounded-full bg-metro-accent"
+                                title="Due"
+                              />
+                            ) : (
+                              <span>{c.interval}d</span>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -902,90 +1084,83 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
             className="hidden"
           />
 
-          {/* 4-Card-Type Segmented Selector */}
-          <div className="grid grid-cols-4 border border-metro-border bg-metro-surface rounded-[2px] shrink-0">
+          {/* 4-Card-Type Icon-Only Segmented Selector */}
+          <div className="grid grid-cols-4 border border-metro-border bg-metro-surface rounded-[2px] shrink-0 overflow-hidden">
             {(
               [
-                { id: 'qa' as ComposerCardType, label: 'Front/Back' },
-                { id: 'cloze' as ComposerCardType, label: 'Cloze' },
-                { id: 'image' as ComposerCardType, label: 'Image' },
-                { id: 'image-occlusion' as ComposerCardType, label: 'Occlusion' },
+                { id: 'qa' as ComposerCardType, label: 'Front / Back', icon: FlipHorizontal2 },
+                { id: 'cloze' as ComposerCardType, label: 'Cloze', icon: TextCursorInput },
+                { id: 'image' as ComposerCardType, label: 'Image', icon: ImageIcon },
+                { id: 'image-occlusion' as ComposerCardType, label: 'Occlusion', icon: ScanEye },
               ] as const
-            ).map((item, idx) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onChangeDraft({ ...draft, type: item.id })}
-                className={`h-7 text-[10px] font-semibold cursor-pointer whitespace-nowrap ${
-                  idx > 0 ? 'border-l border-metro-border' : ''
-                } ${
-                  draft.type === item.id
-                    ? 'bg-metro-ink text-metro-bg'
-                    : 'text-metro-muted hover:text-metro-ink'
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
+            ).map((item, idx) => {
+              const Icon = item.icon;
+              const active = draft.type === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onChangeDraft({ ...draft, type: item.id })}
+                  title={item.label}
+                  aria-label={item.label}
+                  aria-pressed={active}
+                  className={`h-7 flex items-center justify-center cursor-pointer ${
+                    idx > 0 ? 'border-l border-metro-border' : ''
+                  } ${
+                    active
+                      ? 'bg-metro-ink text-metro-bg'
+                      : 'text-metro-muted hover:text-metro-ink'
+                  }`}
+                >
+                  <Icon className="w-3.5 h-3.5" />
+                </button>
+              );
+            })}
           </div>
 
           {/* MODE A: FRONT / BACK */}
           {draft.type === 'qa' && (
-            <div className="space-y-3">
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] font-semibold text-metro-ink">Front</label>
-                  <span className="text-[10px] text-metro-muted">
-                    Select PDF text → Front
-                  </span>
-                </div>
-                <textarea
-                  rows={3}
-                  value={draft.front}
-                  onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
-                  placeholder="Question, term, or prompt..."
-                  className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
-                />
-              </div>
+            <div className="space-y-2.5">
+              <textarea
+                rows={3}
+                value={draft.front}
+                onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
+                placeholder="Front"
+                aria-label="Front"
+                className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
+              />
 
-              <div className="space-y-1">
-                <div className="flex items-center justify-between">
-                  <label className="text-[11px] font-semibold text-metro-ink">Back</label>
-                  <span className="text-[10px] text-metro-muted">
-                    Select PDF text → Back
-                  </span>
-                </div>
-                <textarea
-                  rows={4}
-                  value={draft.back}
-                  onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
-                  placeholder="Answer, mechanism, or explanation..."
-                  className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
-                />
-              </div>
+              <textarea
+                rows={4}
+                value={draft.back}
+                onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
+                placeholder="Back"
+                aria-label="Back"
+                className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
+              />
 
-              {/* Optional Image Attachment on Front or Back */}
+              {/* Optional Image Attachment */}
               <div className="space-y-1.5 pt-1 border-t border-metro-border">
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-[11px] font-medium text-metro-muted">
-                    Optional Image
-                  </span>
+                  <ImageIcon className="w-3.5 h-3.5 text-metro-muted" />
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
                       onClick={() => onRequestPdfSnip('image')}
-                      className="h-6 px-2 border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt text-[10px] font-medium rounded-[2px] flex items-center gap-1 cursor-pointer"
+                      title="Snip PDF"
+                      aria-label="Snip PDF"
+                      className="h-7 w-7 border border-metro-border bg-metro-surface text-metro-accent hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
                     >
-                      <Scissors className="w-3 h-3 text-metro-accent" />
-                      <span>Snip PDF</span>
+                      <Scissors className="w-3.5 h-3.5" />
                     </button>
                     <button
                       type="button"
                       onClick={() => imageUploadRef.current?.click()}
-                      className="h-6 px-2 border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt text-[10px] font-medium rounded-[2px] flex items-center gap-1 cursor-pointer"
+                      title="Upload image"
+                      aria-label="Upload image"
+                      className="h-7 w-7 border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
                     >
-                      <Upload className="w-3 h-3" />
-                      <span>Upload</span>
+                      <Upload className="w-3.5 h-3.5" />
                     </button>
                   </div>
                 </div>
@@ -1006,17 +1181,20 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                             imageSide: draft.imageSide === 'front' ? 'back' : 'front',
                           })
                         }
-                        className="h-6 px-2 border border-metro-border bg-metro-bg text-metro-ink text-[10px] font-medium rounded-[2px] flex items-center gap-1 cursor-pointer"
+                        title={`Image on ${draft.imageSide === 'front' ? 'Front' : 'Back'} — click to flip`}
+                        className="h-6 px-2 border border-metro-border bg-metro-bg text-metro-ink text-[10px] font-mono font-bold rounded-[2px] flex items-center gap-1 cursor-pointer"
                       >
                         <FlipHorizontal2 className="w-3 h-3 text-metro-accent" />
-                        <span>On {draft.imageSide === 'front' ? 'Front' : 'Back'}</span>
+                        <span>{draft.imageSide === 'front' ? 'F' : 'B'}</span>
                       </button>
                       <button
                         type="button"
                         onClick={() => onChangeDraft({ ...draft, imageDataUrl: undefined })}
-                        className="text-[10px] text-metro-danger hover:underline cursor-pointer"
+                        title="Remove image"
+                        aria-label="Remove image"
+                        className="h-6 w-6 flex items-center justify-center text-metro-muted hover:text-metro-danger cursor-pointer"
                       >
-                        Remove
+                        <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
@@ -1027,18 +1205,18 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
 
           {/* MODE B: CLOZE */}
           {draft.type === 'cloze' && (
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               <div className="space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <label className="text-[11px] font-semibold text-metro-ink">
-                    Cloze Statement
-                  </label>
+                <div className="flex items-center justify-end">
                   <button
                     type="button"
                     onClick={handleWrapClozeSelection}
-                    className="h-6 px-2 border border-metro-accent bg-metro-accent-soft text-metro-accent hover:bg-metro-accent hover:text-metro-accent-ink text-[10px] font-semibold rounded-[2px] cursor-pointer whitespace-nowrap"
+                    title="Hide selected phrase as cloze"
+                    aria-label="Hide selected phrase as cloze"
+                    className="h-6 px-2 border border-metro-accent bg-metro-accent-soft text-metro-accent hover:bg-metro-accent hover:text-metro-accent-ink text-[10px] font-mono font-bold rounded-[2px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
                   >
-                    Hide Selection
+                    <EyeOff className="w-3 h-3" />
+                    <span>[…]</span>
                   </button>
                 </div>
                 <textarea
@@ -1046,7 +1224,8 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                   rows={4}
                   value={draft.front}
                   onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
-                  placeholder="Paste or type a sentence, then select a phrase and tap Hide Selection — or tap words below."
+                  placeholder="Cloze..."
+                  aria-label="Cloze statement"
                   className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
                 />
                 {clozeHint && (
@@ -1054,89 +1233,76 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                 )}
               </div>
 
-              {/* Interactive Tap-to-Cloze Strip (effortless on desktop & iPad touch) */}
               {clozeTokens.length > 0 && (
-                <div className="space-y-1">
-                  <div className="text-[10px] font-medium text-metro-muted">
-                    Tap any word to hide or unhide it:
-                  </div>
-                  <div className="p-2.5 border border-metro-border bg-metro-surface rounded-[2px] text-xs leading-loose flex flex-wrap gap-y-1">
-                    {clozeTokens.map((tok, i) => {
-                      if (!tok.isWord) {
-                        return (
-                          <span key={i} className="whitespace-pre">
-                            {tok.display}
-                          </span>
-                        );
-                      }
+                <div className="p-2 border border-metro-border bg-metro-surface rounded-[2px] text-xs leading-loose flex flex-wrap gap-y-1">
+                  {clozeTokens.map((tok, i) => {
+                    if (!tok.isWord) {
                       return (
-                        <button
-                          key={i}
-                          type="button"
-                          onClick={() => {
-                            const updated = toggleTokenClozeAt(draft.front, i);
-                            const answers = extractClozeAnswers(updated);
-                            onChangeDraft({
-                              ...draft,
-                              front: updated,
-                              back: answers.join(', '),
-                            });
-                          }}
-                          className={`px-1 rounded-[2px] transition-colors cursor-pointer ${
-                            tok.isCloze
-                              ? 'bg-metro-accent text-metro-accent-ink font-semibold'
-                              : 'hover:bg-metro-accent-soft text-metro-ink'
-                          }`}
-                        >
+                        <span key={i} className="whitespace-pre">
                           {tok.display}
-                        </button>
+                        </span>
                       );
-                    })}
-                  </div>
+                    }
+                    return (
+                      <button
+                        key={i}
+                        type="button"
+                        onClick={() => {
+                          const updated = toggleTokenClozeAt(draft.front, i);
+                          const answers = extractClozeAnswers(updated);
+                          onChangeDraft({
+                            ...draft,
+                            front: updated,
+                            back: answers.join(', '),
+                          });
+                        }}
+                        className={`px-1 rounded-[2px] transition-colors cursor-pointer ${
+                          tok.isCloze
+                            ? 'bg-metro-accent text-metro-accent-ink font-semibold'
+                            : 'hover:bg-metro-accent-soft text-metro-ink'
+                        }`}
+                      >
+                        {tok.display}
+                      </button>
+                    );
+                  })}
                 </div>
               )}
 
-              <div className="space-y-1">
-                <label className="text-[11px] font-medium text-metro-muted">
-                  Extra Note (shown on reveal)
-                </label>
-                <input
-                  type="text"
-                  value={draft.back}
-                  onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
-                  placeholder="Auto-filled from hidden words or add extra context..."
-                  className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
-                />
-              </div>
+              <input
+                type="text"
+                value={draft.back}
+                onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
+                placeholder="Note..."
+                aria-label="Extra note"
+                className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
+              />
             </div>
           )}
 
           {/* MODE C: IMAGE CARD */}
           {draft.type === 'image' && (
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               {!draft.imageDataUrl ? (
-                <div className="border border-dashed border-metro-border bg-metro-surface p-4 rounded-[2px] text-center space-y-2.5">
-                  <p className="text-xs text-metro-muted">
-                    Snip any figure, equation, or table straight from the PDF.
-                  </p>
-                  <div className="flex items-center justify-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onRequestPdfSnip('image')}
-                      className="h-8 px-3 border border-metro-accent bg-metro-accent text-metro-accent-ink text-xs font-semibold rounded-[2px] flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Scissors className="w-3.5 h-3.5" />
-                      <span>Snip from PDF</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => imageUploadRef.current?.click()}
-                      className="h-8 px-3 border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt text-xs font-medium rounded-[2px] flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>Upload</span>
-                    </button>
-                  </div>
+                <div className="border border-dashed border-metro-border bg-metro-surface py-6 px-4 rounded-[2px] flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onRequestPdfSnip('image')}
+                    title="Snip from PDF"
+                    aria-label="Snip from PDF"
+                    className="h-9 w-9 border border-metro-accent bg-metro-accent text-metro-accent-ink rounded-[2px] flex items-center justify-center cursor-pointer"
+                  >
+                    <Scissors className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => imageUploadRef.current?.click()}
+                    title="Upload image"
+                    aria-label="Upload image"
+                    className="h-9 w-9 border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" />
+                  </button>
                 </div>
               ) : (
                 <div className="border border-metro-border bg-metro-surface p-2 rounded-[2px] space-y-2">
@@ -1154,116 +1320,132 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                           imageSide: draft.imageSide === 'front' ? 'back' : 'front',
                         })
                       }
-                      className="h-6 px-2 border border-metro-border bg-metro-bg text-metro-ink text-[11px] font-medium rounded-[2px] flex items-center gap-1 cursor-pointer"
+                      title={`Image on ${draft.imageSide === 'front' ? 'Front' : 'Back'} — click to flip`}
+                      className="h-6 px-2 border border-metro-border bg-metro-bg text-metro-ink text-[10px] font-mono font-bold rounded-[2px] flex items-center gap-1 cursor-pointer"
                     >
                       <FlipHorizontal2 className="w-3 h-3 text-metro-accent" />
-                      <span>Image on {draft.imageSide === 'front' ? 'Front' : 'Back'}</span>
+                      <span>{draft.imageSide === 'front' ? 'F' : 'B'}</span>
                     </button>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-1">
                       <button
                         type="button"
                         onClick={() => onRequestPdfSnip('image')}
-                        className="text-[11px] text-metro-accent hover:underline cursor-pointer"
+                        title="Re-snip from PDF"
+                        aria-label="Re-snip from PDF"
+                        className="h-6 w-6 flex items-center justify-center text-metro-accent hover:bg-metro-bg rounded-[2px] cursor-pointer"
                       >
-                        Re-snip
+                        <Scissors className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
                         onClick={() => onChangeDraft({ ...draft, imageDataUrl: undefined })}
-                        className="text-[11px] text-metro-danger hover:underline cursor-pointer"
+                        title="Remove image"
+                        aria-label="Remove image"
+                        className="h-6 w-6 flex items-center justify-center text-metro-muted hover:text-metro-danger rounded-[2px] cursor-pointer"
                       >
-                        Remove
+                        <Trash2 className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
                 </div>
               )}
 
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-metro-ink">
-                  Front Prompt
-                </label>
-                <input
-                  type="text"
-                  value={draft.front}
-                  onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
-                  placeholder={
-                    draft.imageSide === 'front'
-                      ? 'e.g. Identify this structure'
-                      : 'e.g. Recall this pathway or diagram'
-                  }
-                  className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
-                />
-              </div>
+              <input
+                type="text"
+                value={draft.front}
+                onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
+                placeholder="Front"
+                aria-label="Front prompt"
+                className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
+              />
 
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-metro-ink">
-                  Back Answer
-                </label>
-                <textarea
-                  rows={3}
-                  value={draft.back}
-                  onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
-                  placeholder="Answer, key points, or explanation..."
-                  className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
-                />
-              </div>
+              <textarea
+                rows={3}
+                value={draft.back}
+                onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
+                placeholder="Back"
+                aria-label="Back answer"
+                className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
+              />
             </div>
           )}
 
           {/* MODE D: IMAGE OCCLUSION */}
           {draft.type === 'image-occlusion' && (
-            <div className="space-y-3">
+            <div className="space-y-2.5">
               {!draft.imageDataUrl ? (
-                <div className="border border-dashed border-metro-border bg-metro-surface p-4 rounded-[2px] text-center space-y-2.5">
-                  <p className="text-xs text-metro-muted">
-                    Snip a labeled diagram or table, then drag masks over labels to hide them.
-                  </p>
-                  <div className="flex items-center justify-center gap-2">
-                    <button
-                      type="button"
-                      onClick={() => onRequestPdfSnip('occlusion')}
-                      className="h-8 px-3 border border-metro-accent bg-metro-accent text-metro-accent-ink text-xs font-semibold rounded-[2px] flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Scissors className="w-3.5 h-3.5" />
-                      <span>Snip Diagram</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => imageUploadRef.current?.click()}
-                      className="h-8 px-3 border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt text-xs font-medium rounded-[2px] flex items-center gap-1.5 cursor-pointer"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                      <span>Upload</span>
-                    </button>
-                  </div>
+                <div className="border border-dashed border-metro-border bg-metro-surface py-6 px-4 rounded-[2px] flex items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => onRequestPdfSnip('occlusion')}
+                    title="Snip diagram"
+                    aria-label="Snip diagram"
+                    className="h-9 w-9 border border-metro-accent bg-metro-accent text-metro-accent-ink rounded-[2px] flex items-center justify-center cursor-pointer"
+                  >
+                    <Scissors className="w-4 h-4" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => imageUploadRef.current?.click()}
+                    title="Upload diagram"
+                    aria-label="Upload diagram"
+                    className="h-9 w-9 border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
+                  >
+                    <Upload className="w-4 h-4" />
+                  </button>
                 </div>
               ) : (
                 <div className="space-y-2">
+                  <div className="grid grid-cols-3 border border-metro-border bg-metro-bg rounded-[2px] overflow-hidden">
+                    {OCCLUSION_MODE_OPTIONS.map((opt) => {
+                      const active = draft.occlusionMode === opt.id;
+                      return (
+                        <button
+                          key={opt.id}
+                          type="button"
+                          onClick={() => onChangeDraft({ ...draft, occlusionMode: opt.id })}
+                          title={opt.hint}
+                          className={`h-7 text-[10.5px] font-medium border-r border-metro-border last:border-r-0 cursor-pointer ${
+                            active
+                              ? 'bg-metro-accent text-metro-accent-ink font-semibold'
+                              : 'text-metro-muted hover:text-metro-ink hover:bg-metro-surface'
+                          }`}
+                        >
+                          {opt.short}
+                        </button>
+                      );
+                    })}
+                  </div>
+
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="text-metro-muted font-mono tabular-nums">
-                      Drag on image · {draft.occlusionRects.length} mask
-                      {draft.occlusionRects.length === 1 ? '' : 's'}
+                      #{draft.occlusionRects.length}
                     </span>
                     <div className="flex items-center gap-1">
                       <button
                         type="button"
                         onClick={() => setInlineOccPeek((v) => !v)}
                         title={inlineOccPeek ? 'Solid masks' : 'Peek underneath'}
-                        className="h-6 px-1.5 border border-metro-border bg-metro-surface text-metro-ink rounded-[2px] flex items-center gap-1 text-[10px] cursor-pointer"
+                        aria-label={inlineOccPeek ? 'Solid masks' : 'Peek underneath'}
+                        className="h-6 w-6 border border-metro-border bg-metro-surface text-metro-ink rounded-[2px] flex items-center justify-center cursor-pointer"
                       >
                         {inlineOccPeek ? <EyeOff className="w-3 h-3" /> : <Eye className="w-3 h-3" />}
-                        <span>Peek</span>
                       </button>
                       <button
                         type="button"
                         disabled={draft.occlusionRects.length === 0}
-                        onClick={() =>
+                        onClick={() => {
+                          const nextLen = draft.occlusionRects.length - 1;
+                          setSelectedInlineMaskIdx((sel) =>
+                            sel !== null && sel >= nextLen ? null : sel
+                          );
                           onChangeDraft({
                             ...draft,
                             occlusionRects: draft.occlusionRects.slice(0, -1),
-                          })
-                        }
+                            occlusionLabels: (draft.occlusionLabels ?? []).slice(0, nextLen),
+                            occlusionGroups: (draft.occlusionGroups ?? []).slice(0, nextLen),
+                          });
+                        }}
                         title="Undo mask"
                         aria-label="Undo mask"
                         className="h-6 w-6 border border-metro-border bg-metro-surface text-metro-ink rounded-[2px] flex items-center justify-center disabled:opacity-35 cursor-pointer"
@@ -1273,7 +1455,17 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                       <button
                         type="button"
                         disabled={draft.occlusionRects.length === 0}
-                        onClick={() => onChangeDraft({ ...draft, occlusionRects: [] })}
+                        onClick={() => {
+                          setSelectedInlineMaskIdx(null);
+                          onChangeDraft({
+                            ...draft,
+                            occlusionRects: [],
+                            occlusionLabels: [],
+                            occlusionGroups: [],
+                            occlusionTargetIndices: [],
+                            occlusionTargetIndex: undefined,
+                          });
+                        }}
                         title="Clear masks"
                         aria-label="Clear masks"
                         className="h-6 w-6 border border-metro-border bg-metro-surface text-metro-danger rounded-[2px] flex items-center justify-center disabled:opacity-35 cursor-pointer"
@@ -1299,38 +1491,71 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                         draggable={false}
                         className="block max-w-full max-h-56 w-auto h-auto pointer-events-none"
                       />
-                      {draft.occlusionRects.map((mask, idx) => (
-                        <div
-                          key={idx}
-                          style={{
-                            left: `${mask.x * 100}%`,
-                            top: `${mask.y * 100}%`,
-                            width: `${mask.w * 100}%`,
-                            height: `${mask.h * 100}%`,
-                          }}
-                          className={`absolute border flex items-center justify-center text-[9px] font-mono font-bold ${
-                            inlineOccPeek
-                              ? 'bg-metro-accent/25 border-metro-accent text-metro-accent'
-                              : 'bg-metro-accent border-white text-white'
-                          }`}
-                        >
-                          <span>#{idx + 1}</span>
-                          <button
-                            type="button"
+                      {draft.occlusionRects.map((mask, idx) => {
+                        const isSelected = selectedInlineMaskIdx === idx;
+                        const isTargetMask = Boolean(
+                          draft.editingCardId &&
+                            draft.occlusionMode === 'hide-all-guess-one' &&
+                            (draft.occlusionTargetIndices?.includes(idx) ||
+                              draft.occlusionTargetIndex === idx)
+                        );
+                        return (
+                          <div
+                            key={idx}
                             onClick={(e) => {
                               e.stopPropagation();
-                              onChangeDraft({
-                                ...draft,
-                                occlusionRects: draft.occlusionRects.filter((_, i) => i !== idx),
-                              });
+                              setSelectedInlineMaskIdx(idx);
                             }}
-                            aria-label={`Remove mask ${idx + 1}`}
-                            className="absolute -top-1.5 -right-1.5 w-3.5 h-3.5 bg-metro-ink text-metro-bg border border-white rounded-[1px] flex items-center justify-center cursor-pointer hover:bg-metro-danger"
+                            style={{
+                              left: `${mask.x * 100}%`,
+                              top: `${mask.y * 100}%`,
+                              width: `${mask.w * 100}%`,
+                              height: `${mask.h * 100}%`,
+                            }}
+                            className={`absolute border flex items-center justify-center text-[9px] font-mono font-bold ${
+                              inlineOccPeek
+                                ? isSelected || isTargetMask
+                                  ? 'bg-amber-500/25 border-amber-500 text-amber-700'
+                                  : 'bg-metro-accent/25 border-metro-accent text-metro-accent'
+                                : isSelected || isTargetMask
+                                ? 'bg-amber-500 border-white text-white ring-1 ring-amber-600'
+                                : draft.occlusionMode === 'hide-all-guess-one'
+                                ? 'bg-slate-700 border-white text-white'
+                                : 'bg-metro-accent border-white text-white'
+                            }`}
                           >
-                            <X className="w-2 h-2" />
-                          </button>
-                        </div>
-                      ))}
+                            <span>{isTargetMask ? '?' : `#${idx + 1}`}</span>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setSelectedInlineMaskIdx((sel) =>
+                                  sel === null ? null : sel === idx ? null : sel > idx ? sel - 1 : sel
+                                );
+                                const nextTargets = (draft.occlusionTargetIndices ?? [])
+                                  .filter((i) => i !== idx)
+                                  .map((i) => (i > idx ? i - 1 : i));
+                                onChangeDraft({
+                                  ...draft,
+                                  occlusionRects: draft.occlusionRects.filter((_, i) => i !== idx),
+                                  occlusionLabels: (draft.occlusionLabels ?? []).filter(
+                                    (_, i) => i !== idx
+                                  ),
+                                  occlusionGroups: (draft.occlusionGroups ?? []).filter(
+                                    (_, i) => i !== idx
+                                  ),
+                                  occlusionTargetIndices: nextTargets,
+                                  occlusionTargetIndex: nextTargets[0],
+                                });
+                              }}
+                              aria-label={`Remove mask ${idx + 1}`}
+                              className="absolute -top-1.5 -right-1.5 w-3.5 h-3.5 bg-metro-ink text-metro-bg border border-white rounded-[1px] flex items-center justify-center cursor-pointer hover:bg-metro-danger"
+                            >
+                              <X className="w-2 h-2" />
+                            </button>
+                          </div>
+                        );
+                      })}
                       {inlineOccDrag && (
                         <div
                           style={{
@@ -1344,56 +1569,211 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
                       )}
                     </div>
                   </div>
+
+                  {/* Per-Mask Optional Answer Labels, Grouping & Target Toggles */}
+                  {draft.occlusionRects.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center gap-1 flex-wrap">
+                        {draft.occlusionRects.map((_, idx) => {
+                          const hasLabel = Boolean(draft.occlusionLabels?.[idx]?.trim());
+                          const isSelected = selectedInlineMaskIdx === idx;
+                          const normGroups = normalizeOcclusionGroups(
+                            draft.occlusionRects.length,
+                            draft.occlusionGroups
+                          );
+                          const showGroup =
+                            !draft.editingCardId &&
+                            draft.occlusionMode !== 'all-at-once' &&
+                            draft.occlusionRects.length > 1;
+                          const isTarget = Boolean(
+                            draft.editingCardId &&
+                              draft.occlusionMode === 'hide-all-guess-one' &&
+                              (draft.occlusionTargetIndices?.includes(idx) ||
+                                draft.occlusionTargetIndex === idx)
+                          );
+                          return (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => setSelectedInlineMaskIdx(idx)}
+                              className={`h-5 px-1.5 text-[10px] font-mono border rounded-[2px] cursor-pointer flex items-center gap-1 ${
+                                isSelected
+                                  ? 'bg-amber-500 text-white border-amber-600 font-bold'
+                                  : isTarget
+                                  ? 'bg-amber-500/20 text-amber-700 border-amber-500/60 font-semibold'
+                                  : hasLabel
+                                  ? 'bg-metro-accent-soft text-metro-accent border-metro-accent/50'
+                                  : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink'
+                              }`}
+                            >
+                              <span>{isTarget ? `?${idx + 1}` : `#${idx + 1}`}</span>
+                              {showGroup && (
+                                <span className="text-[9px] opacity-80">G{normGroups[idx]}</span>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      {selectedInlineMaskIdx !== null &&
+                        selectedInlineMaskIdx < draft.occlusionRects.length && (
+                          <div className="flex items-center gap-1">
+                            {!draft.editingCardId &&
+                              draft.occlusionMode !== 'all-at-once' &&
+                              draft.occlusionRects.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const count = draft.occlusionRects.length;
+                                    const nextGroups = normalizeOcclusionGroups(
+                                      count,
+                                      draft.occlusionGroups
+                                    );
+                                    const current = nextGroups[selectedInlineMaskIdx];
+                                    nextGroups[selectedInlineMaskIdx] =
+                                      current >= count ? 1 : current + 1;
+                                    onChangeDraft({ ...draft, occlusionGroups: nextGroups });
+                                  }}
+                                  title="Assign group — masks with the same G# share one card"
+                                  aria-label={`Change group for mask ${selectedInlineMaskIdx + 1}`}
+                                  className="h-7 px-2 text-[10px] font-mono font-bold border border-metro-accent bg-metro-accent-soft text-metro-accent hover:bg-metro-accent hover:text-metro-accent-ink rounded-[2px] cursor-pointer shrink-0"
+                                >
+                                  G
+                                  {
+                                    normalizeOcclusionGroups(
+                                      draft.occlusionRects.length,
+                                      draft.occlusionGroups
+                                    )[selectedInlineMaskIdx]
+                                  }
+                                </button>
+                              )}
+                            {draft.editingCardId &&
+                              draft.occlusionMode === 'hide-all-guess-one' &&
+                              draft.occlusionRects.length > 1 && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const currentSet = new Set(
+                                      draft.occlusionTargetIndices?.length
+                                        ? draft.occlusionTargetIndices
+                                        : draft.occlusionTargetIndex !== undefined
+                                        ? [draft.occlusionTargetIndex]
+                                        : []
+                                    );
+                                    if (currentSet.has(selectedInlineMaskIdx) && currentSet.size > 1) {
+                                      currentSet.delete(selectedInlineMaskIdx);
+                                    } else {
+                                      currentSet.add(selectedInlineMaskIdx);
+                                    }
+                                    const nextTargets = Array.from(currentSet).sort((a, b) => a - b);
+                                    onChangeDraft({
+                                      ...draft,
+                                      occlusionTargetIndices: nextTargets,
+                                      occlusionTargetIndex: nextTargets[0],
+                                    });
+                                  }}
+                                  title="Toggle target (?) vs sibling cover mask"
+                                  aria-label={`Toggle target status for mask ${selectedInlineMaskIdx + 1}`}
+                                  className={`h-7 px-2 text-[10px] font-mono font-bold border rounded-[2px] cursor-pointer shrink-0 ${
+                                    draft.occlusionTargetIndices?.includes(selectedInlineMaskIdx) ||
+                                    draft.occlusionTargetIndex === selectedInlineMaskIdx
+                                      ? 'border-amber-500 bg-amber-500 text-white'
+                                      : 'border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink'
+                                  }`}
+                                >
+                                  ?
+                                </button>
+                              )}
+                            <input
+                              type="text"
+                              value={draft.occlusionLabels?.[selectedInlineMaskIdx] ?? ''}
+                              onChange={(e) => {
+                                const nextLabels = draft.occlusionRects.map(
+                                  (_, i) => draft.occlusionLabels?.[i] ?? ''
+                                );
+                                nextLabels[selectedInlineMaskIdx] = e.target.value;
+                                onChangeDraft({ ...draft, occlusionLabels: nextLabels });
+                              }}
+                              placeholder={`#${selectedInlineMaskIdx + 1}`}
+                              aria-label={`Answer label for mask ${selectedInlineMaskIdx + 1}`}
+                              className="flex-1 min-w-0 h-7 px-2 text-[11px] bg-metro-surface border border-amber-500/70 text-metro-ink rounded-[2px] focus:outline-none focus:border-amber-500"
+                            />
+                          </div>
+                        )}
+                    </div>
+                  )}
                 </div>
               )}
 
-              <div className="space-y-1">
-                <label className="text-[11px] font-semibold text-metro-ink">Card Title</label>
-                <input
-                  type="text"
-                  value={draft.front}
-                  onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
-                  placeholder="e.g. Recall the masked anatomical labels"
-                  className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
-                />
-              </div>
+              <input
+                type="text"
+                value={draft.front}
+                onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
+                placeholder="Front"
+                aria-label="Card title"
+                className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
+              />
 
-              <div className="space-y-1">
-                <label className="text-[11px] font-medium text-metro-muted">
-                  Back Notes (optional)
-                </label>
-                <input
-                  type="text"
-                  value={draft.back}
-                  onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
-                  placeholder="Optional answer key or study note..."
-                  className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
-                />
-              </div>
+              <input
+                type="text"
+                value={draft.back}
+                onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
+                placeholder="Note..."
+                aria-label="Back notes"
+                className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
+              />
             </div>
           )}
 
-          {/* Save / Clear Footer */}
+          {/* Custom Tags for Draft */}
+          <div className="pt-1">
+            <TagEditor
+              tags={draft.tags ?? []}
+              availableTags={availableTags}
+              onToggleTag={(tag) =>
+                onChangeDraft({ ...draft, tags: toggleCustomTag(draft.tags, tag) })
+              }
+              compact
+            />
+          </div>
+
+          {/* Minimal Save / Clear Footer */}
           <div className="pt-2 border-t border-metro-border flex items-center justify-between gap-2 mt-auto">
             <span className="text-[11px] font-mono tabular-nums text-metro-muted">
-              p. {getStudyPageInfo(doc, draft.page || currentPage).label}
+              {getStudyPageInfo(doc, draft.page || currentPage).label}
             </span>
             <div className="flex items-center gap-1.5">
               <button
                 type="button"
                 onClick={() => onResetDraft(draft.type)}
-                className="h-8 px-2.5 border border-metro-border bg-metro-surface text-metro-muted hover:text-metro-ink text-xs rounded-[2px] cursor-pointer"
+                title={draft.editingCardId ? 'Cancel edit' : 'Clear draft'}
+                aria-label={draft.editingCardId ? 'Cancel edit' : 'Clear draft'}
+                className="h-8 w-8 border border-metro-border bg-metro-surface text-metro-muted hover:text-metro-ink rounded-[2px] flex items-center justify-center cursor-pointer"
               >
-                {draft.editingCardId ? 'Cancel' : 'Clear'}
+                {draft.editingCardId ? (
+                  <X className="w-3.5 h-3.5" />
+                ) : (
+                  <RotateCcw className="w-3.5 h-3.5" />
+                )}
               </button>
               <button
                 type="button"
                 disabled={!canSaveDraft}
                 onClick={() => onSaveDraft(draft)}
-                className="h-8 px-3.5 border border-metro-accent bg-metro-accent text-metro-accent-ink text-xs font-semibold rounded-[2px] flex items-center gap-1.5 cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                title={draft.editingCardId ? 'Update card' : 'Save card'}
+                aria-label={draft.editingCardId ? 'Update card' : 'Save card'}
+                className="h-8 px-3 border border-metro-accent bg-metro-accent text-metro-accent-ink text-xs font-mono font-bold rounded-[2px] flex items-center gap-1 cursor-pointer disabled:opacity-35 whitespace-nowrap"
               >
                 <Check className="w-3.5 h-3.5" />
-                <span>{draft.editingCardId ? 'Update Card' : 'Save Card'}</span>
+                {!draft.editingCardId &&
+                  draft.type === 'image-occlusion' &&
+                  draft.occlusionMode !== 'all-at-once' &&
+                  (() => {
+                    const cardCount = getOcclusionBuckets(
+                      draft.occlusionRects.length,
+                      draft.occlusionGroups
+                    ).length;
+                    return cardCount > 1 ? <span className="tabular-nums">{cardCount}</span> : null;
+                  })()}
               </button>
             </div>
           </div>
@@ -1402,3 +1782,5 @@ export const LeftSidebar: React.FC<LeftSidebarProps> = ({
     </aside>
   );
 };
+
+export const LeftSidebar: React.FC<LeftSidebarProps> = React.memo(LeftSidebarInner);

@@ -16,6 +16,7 @@ export type PageTheme =
   | 'warm-night'
   | 'oled-night';
 export type ReaderMode = 'continuous' | 'single';
+export type ToolbarPosition = 'fixed' | 'floating';
 export type RagScope = 'page' | 'document' | 'folder';
 export type HighlightColor = 'yellow' | 'cyan' | 'magenta' | 'lime';
 export type StudyTag = string;
@@ -219,6 +220,7 @@ export interface FlashcardRecord {
   occlusionGroups?: number[]; // optional 1-based group ids aligned to occlusionRects
   occlusionGroupId?: string; // shared id for batch undo / grouping
   sourcePinId?: string; // linked PDF focus pin id so deleting cards cleans up the document mark
+  deck?: string; // optional hierarchical deck path e.g. "Anatomy::Heart"
   tags?: StudyTag[];
   // SM-2 Spaced Repetition fields
   interval: number; // days
@@ -306,36 +308,58 @@ export interface WritingConfig {
 }
 
 export type ShortcutActionId =
-  | 'toggleLeftPane'
-  | 'toggleRightPane'
-  | 'toggleAnnotate'
-  | 'toggleDial'
-  | 'toggleReaderMode'
-  | 'toggleFitWidth'
-  | 'toggleCrop'
+  // Basics
   | 'prevPage'
   | 'nextPage'
   | 'zoomIn'
   | 'zoomOut'
+  | 'toggleFitWidth'
+  | 'toggleReaderMode'
+  | 'toggleLeftPane'
+  | 'toggleRightPane'
   | 'openLibrary'
-  | 'openSettings';
+  | 'openSearch'
+  | 'openSettings'
+  | 'revealCard'
+  | 'rateAgain'
+  | 'rateHard'
+  | 'rateGood'
+  | 'rateEasy'
+  // Advanced
+  | 'openCommandPalette'
+  | 'openStudyMode'
+  | 'newCard'
+  | 'openTagManager'
+  | 'toggleAnnotate'
+  | 'toggleDial'
+  | 'toggleCrop';
 
 export type KeyboardShortcutsConfig = Record<ShortcutActionId, string>;
 
 export const DEFAULT_SHORTCUTS: KeyboardShortcutsConfig = {
-  toggleLeftPane: '[',
-  toggleRightPane: ']',
-  toggleAnnotate: 'a',
-  toggleDial: 'd',
-  toggleReaderMode: 'v',
-  toggleFitWidth: 'w',
-  toggleCrop: 'c',
   prevPage: 'arrowleft',
   nextPage: 'arrowright',
   zoomIn: '=',
   zoomOut: '-',
+  toggleFitWidth: 'w',
+  toggleReaderMode: 'v',
+  toggleLeftPane: '[',
+  toggleRightPane: ']',
   openLibrary: 'l',
+  openSearch: 'mod+f',
   openSettings: ',',
+  revealCard: 'space',
+  rateAgain: '1',
+  rateHard: '2',
+  rateGood: '3',
+  rateEasy: '4',
+  openCommandPalette: 'mod+k',
+  openStudyMode: 's',
+  newCard: 'n',
+  openTagManager: 't',
+  toggleAnnotate: 'a',
+  toggleDial: 'd',
+  toggleCrop: 'c',
 };
 
 export interface AppSettings {
@@ -343,6 +367,7 @@ export interface AppSettings {
   theme: AppTheme;
   pageTheme: PageTheme;
   readerMode: ReaderMode;
+  toolbarPosition?: ToolbarPosition;
   zoom: number;
   fitToWidth: boolean;
   pageCrop: PageCropConfig;
@@ -365,6 +390,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   theme: 'high-contrast-light',
   pageTheme: 'crisp-white',
   readerMode: 'continuous',
+  toolbarPosition: 'fixed',
   zoom: 1.0,
   fitToWidth: false,
   pageCrop: {
@@ -1018,6 +1044,7 @@ export async function loadSettings(): Promise<AppSettings> {
     ...DEFAULT_SETTINGS,
     ...saved,
     pageTheme: derivedPageTheme,
+    toolbarPosition: saved.toolbarPosition === 'floating' ? 'floating' : 'fixed',
     aiEnabled: needsAiDefaultMigration ? false : Boolean(saved.aiEnabled),
     aiDefaultOffMigrated: true,
     pageCrop: { ...DEFAULT_SETTINGS.pageCrop, ...(saved.pageCrop ?? {}) },
@@ -1035,4 +1062,234 @@ export async function loadSettings(): Promise<AppSettings> {
 export async function saveSettings(settings: AppSettings): Promise<void> {
   const db = await getLexiconDB();
   await db.put('settings', { ...settings, aiDefaultOffMigrated: true });
+}
+
+export interface TagUsageSummary {
+  tag: string;
+  key: string; // lowercase canonical key
+  highlights: number;
+  flashcards: number;
+  pins: number;
+  total: number;
+}
+
+export interface TagMutationResult {
+  highlightsUpdated: number;
+  flashcardsUpdated: number;
+  pinsUpdated: number;
+}
+
+function dedupeTags(list: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of list) {
+    const clean = normalizeTag(raw);
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+  }
+  return out;
+}
+
+export async function getAllTagUsage(): Promise<TagUsageSummary[]> {
+  const [highlights, flashcards, pins] = await Promise.all([
+    getAllHighlights(),
+    getAllFlashcards(),
+    getAllFocusPins(),
+  ]);
+  const map = new Map<string, TagUsageSummary>();
+  const bump = (raw: string, bucket: 'highlights' | 'flashcards' | 'pins') => {
+    const clean = normalizeTag(raw);
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { tag: clean, key, highlights: 0, flashcards: 0, pins: 0, total: 0 };
+      map.set(key, entry);
+    }
+    entry[bucket] += 1;
+    entry.total += 1;
+  };
+  for (const h of highlights) {
+    for (const t of dedupeTags(h.tags ?? [])) bump(t, 'highlights');
+  }
+  for (const c of flashcards) {
+    for (const t of dedupeTags(c.tags ?? [])) bump(t, 'flashcards');
+  }
+  for (const p of pins) {
+    for (const t of dedupeTags(p.tags ?? [])) bump(t, 'pins');
+  }
+  return Array.from(map.values()).sort((a, b) => a.tag.localeCompare(b.tag));
+}
+
+async function rewriteTagsGlobally(
+  transform: (tags: string[]) => string[] | null
+): Promise<TagMutationResult> {
+  const db = await getLexiconDB();
+  const tx = db.transaction(['highlights', 'flashcards', 'focusPins'], 'readwrite');
+  const hlStore = tx.objectStore('highlights');
+  const fcStore = tx.objectStore('flashcards');
+  const pinStore = tx.objectStore('focusPins');
+
+  const [highlights, flashcards, pins] = await Promise.all([
+    hlStore.getAll(),
+    fcStore.getAll(),
+    pinStore.getAll(),
+  ]);
+
+  let highlightsUpdated = 0;
+  let flashcardsUpdated = 0;
+  let pinsUpdated = 0;
+
+  for (const h of highlights) {
+    if (!h.tags || h.tags.length === 0) continue;
+    const next = transform(h.tags);
+    if (next !== null) {
+      await hlStore.put({ ...h, tags: next });
+      highlightsUpdated += 1;
+    }
+  }
+  for (const c of flashcards) {
+    if (!c.tags || c.tags.length === 0) continue;
+    const next = transform(c.tags);
+    if (next !== null) {
+      await fcStore.put({ ...c, tags: next });
+      flashcardsUpdated += 1;
+    }
+  }
+  for (const p of pins) {
+    if (!p.tags || p.tags.length === 0) continue;
+    const next = transform(p.tags);
+    if (next !== null) {
+      await pinStore.put({ ...p, tags: next });
+      pinsUpdated += 1;
+    }
+  }
+
+  await tx.done;
+  return { highlightsUpdated, flashcardsUpdated, pinsUpdated };
+}
+
+export async function renameTagGlobally(
+  fromTag: string,
+  toTag: string
+): Promise<TagMutationResult> {
+  const fromKey = normalizeTag(fromTag).toLowerCase();
+  const cleanTo = normalizeTag(toTag);
+  if (!fromKey || !cleanTo) {
+    return { highlightsUpdated: 0, flashcardsUpdated: 0, pinsUpdated: 0 };
+  }
+  return rewriteTagsGlobally((tags) => {
+    let changed = false;
+    const mapped = tags.map((t) => {
+      if (normalizeTag(t).toLowerCase() === fromKey) {
+        if (t !== cleanTo) changed = true;
+        return cleanTo;
+      }
+      return t;
+    });
+    if (!changed) return null;
+    return dedupeTags(mapped);
+  });
+}
+
+export async function mergeTagsGlobally(
+  sourceTags: string[],
+  targetTag: string
+): Promise<TagMutationResult> {
+  const cleanTarget = normalizeTag(targetTag);
+  const sourceKeys = new Set(
+    sourceTags.map((t) => normalizeTag(t).toLowerCase()).filter(Boolean)
+  );
+  if (!cleanTarget || sourceKeys.size === 0) {
+    return { highlightsUpdated: 0, flashcardsUpdated: 0, pinsUpdated: 0 };
+  }
+  return rewriteTagsGlobally((tags) => {
+    let matched = false;
+    const mapped = tags.map((t) => {
+      if (sourceKeys.has(normalizeTag(t).toLowerCase())) {
+        matched = true;
+        return cleanTarget;
+      }
+      return t;
+    });
+    if (!matched) return null;
+    return dedupeTags(mapped);
+  });
+}
+
+export async function deleteTagGlobally(tagToDelete: string): Promise<TagMutationResult> {
+  const targetKey = normalizeTag(tagToDelete).toLowerCase();
+  if (!targetKey) {
+    return { highlightsUpdated: 0, flashcardsUpdated: 0, pinsUpdated: 0 };
+  }
+  return rewriteTagsGlobally((tags) => {
+    const filtered = tags.filter((t) => normalizeTag(t).toLowerCase() !== targetKey);
+    if (filtered.length === tags.length) return null;
+    return filtered;
+  });
+}
+
+function normalizeDeckKey(raw?: string): string {
+  if (!raw) return '';
+  return raw
+    .split('::')
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .join('::');
+}
+
+export async function renameDeckGlobally(oldPath: string, newPath: string): Promise<number> {
+  const from = normalizeDeckKey(oldPath);
+  const to = normalizeDeckKey(newPath);
+  if (!from || !to) return 0;
+  const fromLower = from.toLowerCase();
+  const db = await getLexiconDB();
+  const tx = db.transaction('flashcards', 'readwrite');
+  const all = await tx.store.getAll();
+  let updated = 0;
+  for (const card of all) {
+    const cur = normalizeDeckKey(card.deck);
+    if (!cur) continue;
+    const curLower = cur.toLowerCase();
+    if (curLower === fromLower) {
+      if (card.deck !== to) {
+        await tx.store.put({ ...card, deck: to });
+        updated += 1;
+      }
+    } else if (curLower.startsWith(`${fromLower}::`)) {
+      const nextDeck = `${to}${cur.slice(from.length)}`;
+      if (card.deck !== nextDeck) {
+        await tx.store.put({ ...card, deck: nextDeck });
+        updated += 1;
+      }
+    }
+  }
+  await tx.done;
+  return updated;
+}
+
+export async function deleteDeckGlobally(deckPath: string): Promise<number> {
+  const target = normalizeDeckKey(deckPath);
+  if (!target) return 0;
+  const targetLower = target.toLowerCase();
+  const parts = target.split('::');
+  const fallbackParent = parts.length > 1 ? parts.slice(0, -1).join('::') : '';
+  const db = await getLexiconDB();
+  const tx = db.transaction('flashcards', 'readwrite');
+  const all = await tx.store.getAll();
+  let updated = 0;
+  for (const card of all) {
+    const cur = normalizeDeckKey(card.deck);
+    if (!cur) continue;
+    const curLower = cur.toLowerCase();
+    if (curLower === targetLower || curLower.startsWith(`${targetLower}::`)) {
+      await tx.store.put({ ...card, deck: fallbackParent || undefined });
+      updated += 1;
+    }
+  }
+  await tx.done;
+  return updated;
 }

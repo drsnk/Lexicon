@@ -16,8 +16,15 @@ import {
   FileText,
   AlertTriangle,
   Blocks,
-  Pin,
   Download,
+  PanelTop,
+  Layers2,
+  Tag,
+  Code2,
+  Wrench,
+  Pencil,
+  Trash2,
+  Plus,
 } from 'lucide-react';
 import {
   DEFAULT_SHORTCUTS,
@@ -26,14 +33,25 @@ import {
   type PageTheme,
   type ShortcutActionId,
   type StylusDefaultMode,
+  type ToolbarPosition,
 } from '../db/schema';
+import { PWAInstallButton } from './PWAInstallButton';
 import {
+  MOUSE_SHORTCUT_META,
   SHORTCUT_ACTION_META,
   eventToShortcutString,
   formatShortcutBinding,
+  type ShortcutGroup,
+  type ShortcutTier,
 } from '../utils/shortcuts';
 import { PLUGIN_MANIFESTS } from '../plugins/registry';
-import type { PluginHostContext, PluginId } from '../plugins/types';
+import type { CustomPluginDefinition } from '../plugins/custom/storage';
+import type {
+  PluginHostContext,
+  PluginId,
+  PluginPlacement,
+  PluginPlacementMap,
+} from '../plugins/types';
 
 const LazyExportPlugin = React.lazy(() => import('../plugins/export/ExportPlugin'));
 
@@ -42,6 +60,7 @@ interface SettingsModalProps {
   theme: AppTheme;
   pageTheme: PageTheme;
   stylusDefaultMode: StylusDefaultMode;
+  toolbarPosition?: ToolbarPosition;
   shortcuts: KeyboardShortcutsConfig;
   aiEnabled: boolean;
   aiEngineLabel: string;
@@ -50,6 +69,7 @@ interface SettingsModalProps {
   onChangeTheme: (theme: AppTheme) => void;
   onChangePageTheme: (pageTheme: PageTheme) => void;
   onChangeStylusDefaultMode: (mode: StylusDefaultMode) => void;
+  onChangeToolbarPosition?: (position: ToolbarPosition) => void;
   onChangeShortcuts: (next: KeyboardShortcutsConfig) => void;
   onRecordingShortcutChange?: (recording: boolean) => void;
   onToggleAiEnabled: (enabled: boolean) => void;
@@ -57,9 +77,16 @@ interface SettingsModalProps {
   onResetDemoCorpus: () => void;
   enabledPlugins?: Record<PluginId, boolean>;
   onTogglePlugin?: (id: PluginId, enabled: boolean) => void;
-  pinnedPluginIds?: PluginId[];
-  onTogglePinPlugin?: (id: PluginId) => void;
+  placements?: PluginPlacementMap;
+  onTogglePluginPlacement?: (id: string, target: PluginPlacement) => void;
+  customPlugins?: CustomPluginDefinition[];
+  onOpenAddCustomPlugin?: () => void;
+  onEditCustomPlugin?: (plugin: CustomPluginDefinition) => void;
+  onToggleCustomPlugin?: (id: string, enabled: boolean) => void;
+  onDeleteCustomPlugin?: (id: string) => void;
   pluginContext?: PluginHostContext;
+  tagCount?: number;
+  onOpenTagManager?: () => void;
 }
 
 const APP_THEMES: Array<{
@@ -113,17 +140,17 @@ const PAGE_THEMES_DARK: Array<{
   { id: 'oled-night', label: 'OLED', bg: '#090909', ink: '#DCDFE4', border: '#2E343F' },
 ];
 
-const SHORTCUT_GROUPS: Array<'Navigation' | 'Reader & Tools' | 'Panels'> = [
-  'Navigation',
-  'Reader & Tools',
-  'Panels',
-];
+const SHORTCUT_GROUPS_BY_TIER: Record<ShortcutTier, ShortcutGroup[]> = {
+  basics: ['Navigation', 'Panels', 'Review'],
+  advanced: ['Study & Quick Actions', 'Reader Tools'],
+};
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
   open,
   theme,
   pageTheme,
   stylusDefaultMode,
+  toolbarPosition = 'fixed',
   shortcuts,
   aiEnabled,
   aiEngineLabel,
@@ -132,6 +159,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onChangeTheme,
   onChangePageTheme,
   onChangeStylusDefaultMode,
+  onChangeToolbarPosition,
   onChangeShortcuts,
   onRecordingShortcutChange,
   onToggleAiEnabled,
@@ -139,11 +167,19 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onResetDemoCorpus,
   enabledPlugins,
   onTogglePlugin,
-  pinnedPluginIds = [],
-  onTogglePinPlugin,
+  placements = {},
+  onTogglePluginPlacement,
+  customPlugins = [],
+  onOpenAddCustomPlugin,
+  onEditCustomPlugin,
+  onToggleCustomPlugin,
+  onDeleteCustomPlugin,
   pluginContext,
+  tagCount = 0,
+  onOpenTagManager,
 }) => {
   const [activeTab, setActiveTab] = useState<'general' | 'shortcuts' | 'plugins'>('general');
+  const [shortcutTier, setShortcutTier] = useState<ShortcutTier>('basics');
   const [recordingId, setRecordingId] = useState<ShortcutActionId | null>(null);
 
   useEffect(() => {
@@ -288,69 +324,286 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {activeTab === 'plugins' ? (
-          <div className="p-4 space-y-2 max-h-[76dvh] overflow-y-auto">
-            {PLUGIN_MANIFESTS.filter((p) => p.showInLauncher !== false).map((plugin) => {
-              const Icon = plugin.icon;
-              const isOn = enabledPlugins ? enabledPlugins[plugin.id] !== false : plugin.defaultEnabled;
-              const isPinned = pinnedPluginIds.includes(plugin.id);
-              return (
-                <div
-                  key={plugin.id}
-                  className="px-3 py-2.5 border border-metro-border bg-metro-surface rounded-[2px] flex items-center justify-between gap-2"
+          <div className="p-3.5 space-y-3 max-h-[76dvh] overflow-y-auto">
+            {/* Header row with Custom Plugin trigger */}
+            <div className="flex items-center justify-between gap-2 pb-1 border-b border-metro-border">
+              <div className="flex items-center gap-1.5 text-[11px] font-semibold text-metro-muted">
+                <span>Pin:</span>
+                <span className="inline-flex items-center gap-1 text-metro-ink">
+                  <PanelTop className="w-3 h-3" /> Tab
+                </span>
+                <span>·</span>
+                <span className="inline-flex items-center gap-1 text-metro-ink">
+                  <Wrench className="w-3 h-3" /> Tool
+                </span>
+              </div>
+              {onOpenAddCustomPlugin && (
+                <button
+                  type="button"
+                  data-ui-id="btn-add-custom-plugin"
+                  onClick={() => {
+                    onClose();
+                    onOpenAddCustomPlugin();
+                  }}
+                  className="h-7 px-2.5 bg-metro-accent text-metro-accent-ink text-[11px] font-semibold rounded-[2px] inline-flex items-center gap-1 cursor-pointer shrink-0"
                 >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <Icon className="w-4 h-4 text-metro-accent shrink-0" />
-                    <div className="min-w-0">
-                      <div className="flex items-center gap-1.5">
-                        <span className="text-xs font-semibold text-metro-ink truncate">
-                          {plugin.label}
-                        </span>
-                        {plugin.shortcut && (
-                          <kbd className="text-[9px] font-mono text-metro-muted border border-metro-border px-1 rounded-[1px]">
-                            {plugin.shortcut}
-                          </kbd>
-                        )}
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Custom Plugin</span>
+                </button>
+              )}
+            </div>
+
+            {/* Built-in plugins */}
+            <div className="space-y-1.5">
+              {PLUGIN_MANIFESTS.filter((p) => p.showInLauncher !== false).map((plugin) => {
+                const Icon = plugin.icon;
+                const isOn = enabledPlugins
+                  ? enabledPlugins[plugin.id] !== false
+                  : plugin.defaultEnabled;
+                const pluginPlacements = placements[plugin.id] ?? [];
+                const pinnedTab = pluginPlacements.includes('tabbar');
+                const pinnedTool = pluginPlacements.includes('toolbar');
+                return (
+                  <div
+                    key={plugin.id}
+                    className="px-2.5 py-2 border border-metro-border bg-metro-surface rounded-[2px] space-y-1.5"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <Icon className="w-3.5 h-3.5 text-metro-accent shrink-0" />
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="text-xs font-semibold text-metro-ink truncate">
+                              {plugin.label}
+                            </span>
+                            {plugin.shortcut && (
+                              <kbd className="text-[9px] font-mono text-metro-muted border border-metro-border px-1 rounded-[1px] shrink-0">
+                                {plugin.shortcut}
+                              </kbd>
+                            )}
+                          </div>
+                          <p className="text-[10.5px] text-metro-muted truncate">
+                            {plugin.description}
+                          </p>
+                        </div>
                       </div>
-                      <p className="text-[11px] text-metro-muted truncate">
-                        {plugin.description}
-                      </p>
-                    </div>
-                  </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {onTogglePinPlugin && (
                       <button
                         type="button"
-                        disabled={!isOn}
-                        aria-pressed={isPinned}
-                        title={isPinned ? 'Remove from toolbar' : 'Add to toolbar'}
-                        aria-label={isPinned ? `Remove ${plugin.label} from toolbar` : `Add ${plugin.label} to toolbar`}
-                        onClick={() => onTogglePinPlugin(plugin.id)}
-                        className={`h-6 w-6 border rounded-[2px] flex items-center justify-center cursor-pointer disabled:opacity-35 ${
-                          isPinned
-                            ? 'bg-metro-accent-soft border-metro-accent text-metro-accent'
-                            : 'bg-metro-bg border-metro-border text-metro-muted hover:text-metro-ink hover:border-metro-accent'
+                        aria-pressed={isOn}
+                        disabled={!onTogglePlugin}
+                        onClick={() => onTogglePlugin?.(plugin.id, !isOn)}
+                        className={`h-6 px-2 border text-[10px] font-mono font-semibold rounded-[2px] shrink-0 cursor-pointer disabled:opacity-40 ${
+                          isOn
+                            ? 'bg-metro-accent text-metro-accent-ink border-metro-accent'
+                            : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink'
                         }`}
                       >
-                        <Pin className="w-3 h-3" />
+                        {isOn ? 'ON' : 'OFF'}
                       </button>
+                    </div>
+
+                    {isOn && (
+                      <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-metro-border/60">
+                        <div className="flex items-center gap-1">
+                          {onTogglePluginPlacement && (
+                            <>
+                              <button
+                                type="button"
+                                data-ui-id={`pin-tabbar-${plugin.id}`}
+                                aria-pressed={pinnedTab}
+                                title="Pin to tab bar"
+                                onClick={() => onTogglePluginPlacement(plugin.id, 'tabbar')}
+                                className={`h-5 px-1.5 border text-[10px] font-mono rounded-[2px] inline-flex items-center gap-1 cursor-pointer ${
+                                  pinnedTab
+                                    ? 'bg-metro-accent-soft border-metro-accent text-metro-accent font-semibold'
+                                    : 'bg-metro-bg border-metro-border text-metro-muted hover:text-metro-ink'
+                                }`}
+                              >
+                                <PanelTop className="w-2.5 h-2.5" />
+                                <span>Tab</span>
+                              </button>
+                              <button
+                                type="button"
+                                data-ui-id={`pin-toolbar-${plugin.id}`}
+                                aria-pressed={pinnedTool}
+                                title="Pin to reader toolbar"
+                                onClick={() => onTogglePluginPlacement(plugin.id, 'toolbar')}
+                                className={`h-5 px-1.5 border text-[10px] font-mono rounded-[2px] inline-flex items-center gap-1 cursor-pointer ${
+                                  pinnedTool
+                                    ? 'bg-metro-accent-soft border-metro-accent text-metro-accent font-semibold'
+                                    : 'bg-metro-bg border-metro-border text-metro-muted hover:text-metro-ink'
+                                }`}
+                              >
+                                <Wrench className="w-2.5 h-2.5" />
+                                <span>Tool</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                        {pluginContext && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onClose();
+                              pluginContext.openPlugin(plugin.id);
+                            }}
+                            className="h-5 px-2 border border-metro-border bg-metro-bg text-metro-ink hover:border-metro-accent hover:text-metro-accent text-[10px] font-mono font-semibold rounded-[2px] shrink-0 cursor-pointer"
+                          >
+                            Open
+                          </button>
+                        )}
+                      </div>
                     )}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* Custom user plugins */}
+            <div className="pt-2 border-t border-metro-border space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-semibold text-metro-muted">
+                <span className="inline-flex items-center gap-1.5">
+                  <Code2 className="w-3.5 h-3.5 text-metro-accent" />
+                  <span>Custom Plugins ({customPlugins.length})</span>
+                </span>
+              </div>
+
+              {customPlugins.length === 0 ? (
+                <div className="px-3 py-2.5 border border-dashed border-metro-border bg-metro-surface/50 rounded-[2px] text-[11px] text-metro-muted flex items-center justify-between gap-2">
+                  <span>Add HTML/CSS/JS plugins or import JSON.</span>
+                  {onOpenAddCustomPlugin && (
                     <button
                       type="button"
-                      aria-pressed={isOn}
-                      disabled={!onTogglePlugin}
-                      onClick={() => onTogglePlugin?.(plugin.id, !isOn)}
-                      className={`h-6 px-2.5 border text-[10px] font-mono font-semibold rounded-[2px] shrink-0 cursor-pointer disabled:opacity-40 ${
-                        isOn
-                          ? 'bg-metro-accent text-metro-accent-ink border-metro-accent'
-                          : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink'
-                      }`}
+                      onClick={() => {
+                        onClose();
+                        onOpenAddCustomPlugin();
+                      }}
+                      className="text-[10.5px] font-semibold text-metro-accent hover:underline cursor-pointer shrink-0"
                     >
-                      {isOn ? 'ON' : 'OFF'}
+                      Guide & Add
                     </button>
-                  </div>
+                  )}
                 </div>
-              );
-            })}
+              ) : (
+                customPlugins.map((cp) => {
+                  const fullId = `custom:${cp.id}` as const;
+                  const cpPlacements = placements[fullId] ?? [];
+                  const pinnedTab = cpPlacements.includes('tabbar');
+                  const pinnedTool = cpPlacements.includes('toolbar');
+                  return (
+                    <div
+                      key={cp.id}
+                      className="px-2.5 py-2 border border-metro-border bg-metro-surface rounded-[2px] space-y-1.5"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="w-6 h-6 border border-metro-border bg-metro-bg text-metro-accent text-[10px] font-mono font-bold rounded-[2px] flex items-center justify-center shrink-0">
+                            {cp.iconText}
+                          </span>
+                          <div className="min-w-0">
+                            <span className="text-xs font-semibold text-metro-ink truncate block">
+                              {cp.name}
+                            </span>
+                            <p className="text-[10.5px] text-metro-muted truncate">
+                              {cp.description}
+                            </p>
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          aria-pressed={cp.enabled}
+                          disabled={!onToggleCustomPlugin}
+                          onClick={() => onToggleCustomPlugin?.(cp.id, !cp.enabled)}
+                          className={`h-6 px-2 border text-[10px] font-mono font-semibold rounded-[2px] shrink-0 cursor-pointer disabled:opacity-40 ${
+                            cp.enabled
+                              ? 'bg-metro-accent text-metro-accent-ink border-metro-accent'
+                              : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink'
+                          }`}
+                        >
+                          {cp.enabled ? 'ON' : 'OFF'}
+                        </button>
+                      </div>
+
+                      <div className="flex items-center justify-between gap-1.5 pt-1 border-t border-metro-border/60">
+                        <div className="flex items-center gap-1">
+                          {cp.enabled && onTogglePluginPlacement && (
+                            <>
+                              <button
+                                type="button"
+                                aria-pressed={pinnedTab}
+                                title="Pin to tab bar"
+                                onClick={() => onTogglePluginPlacement(fullId, 'tabbar')}
+                                className={`h-5 px-1.5 border text-[10px] font-mono rounded-[2px] inline-flex items-center gap-1 cursor-pointer ${
+                                  pinnedTab
+                                    ? 'bg-metro-accent-soft border-metro-accent text-metro-accent font-semibold'
+                                    : 'bg-metro-bg border-metro-border text-metro-muted hover:text-metro-ink'
+                                }`}
+                              >
+                                <PanelTop className="w-2.5 h-2.5" />
+                                <span>Tab</span>
+                              </button>
+                              <button
+                                type="button"
+                                aria-pressed={pinnedTool}
+                                title="Pin to reader toolbar"
+                                onClick={() => onTogglePluginPlacement(fullId, 'toolbar')}
+                                className={`h-5 px-1.5 border text-[10px] font-mono rounded-[2px] inline-flex items-center gap-1 cursor-pointer ${
+                                  pinnedTool
+                                    ? 'bg-metro-accent-soft border-metro-accent text-metro-accent font-semibold'
+                                    : 'bg-metro-bg border-metro-border text-metro-muted hover:text-metro-ink'
+                                }`}
+                              >
+                                <Wrench className="w-2.5 h-2.5" />
+                                <span>Tool</span>
+                              </button>
+                            </>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1">
+                          {cp.enabled && pluginContext && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                onClose();
+                                pluginContext.openPlugin(fullId);
+                              }}
+                              className="h-5 px-2 border border-metro-border bg-metro-bg text-metro-ink hover:border-metro-accent hover:text-metro-accent text-[10px] font-mono font-semibold rounded-[2px] cursor-pointer"
+                            >
+                              Open
+                            </button>
+                          )}
+                          {onEditCustomPlugin && (
+                            <button
+                              type="button"
+                              title="Edit plugin"
+                              aria-label={`Edit ${cp.name}`}
+                              onClick={() => {
+                                onClose();
+                                onEditCustomPlugin(cp);
+                              }}
+                              className="h-5 w-5 border border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink hover:border-metro-accent rounded-[2px] flex items-center justify-center cursor-pointer"
+                            >
+                              <Pencil className="w-2.5 h-2.5" />
+                            </button>
+                          )}
+                          {onDeleteCustomPlugin && (
+                            <button
+                              type="button"
+                              title="Delete plugin"
+                              aria-label={`Delete ${cp.name}`}
+                              onClick={() => onDeleteCustomPlugin(cp.id)}
+                              className="h-5 w-5 border border-metro-border bg-metro-bg text-metro-muted hover:text-metro-danger hover:border-metro-danger rounded-[2px] flex items-center justify-center cursor-pointer"
+                            >
+                              <Trash2 className="w-2.5 h-2.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
           </div>
         ) : activeTab === 'general' ? (
           <div className="p-4 space-y-4 max-h-[76dvh] overflow-y-auto">
@@ -393,6 +646,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </button>
               </div>
             </div>
+
+            {/* Reader Toolbar Position (Fixed Top vs Floating Bottom) */}
+            {onChangeToolbarPosition && (
+              <div className="border-t border-metro-border pt-3 space-y-2">
+                <div className="flex items-center gap-1.5 text-xs font-semibold text-metro-ink">
+                  <PanelTop className="w-3.5 h-3.5 text-metro-muted" />
+                  <span>Reader Toolbar</span>
+                </div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  <button
+                    type="button"
+                    data-ui-id="toolbar-position-fixed"
+                    onClick={() => onChangeToolbarPosition('fixed')}
+                    aria-pressed={toolbarPosition === 'fixed'}
+                    title="Dock reader toolbar at top"
+                    className={`h-10 px-3 border rounded-[2px] flex items-center justify-center gap-2 text-xs font-semibold cursor-pointer ${
+                      toolbarPosition === 'fixed'
+                        ? 'border-metro-accent bg-metro-accent-soft text-metro-ink'
+                        : 'border-metro-border bg-metro-surface text-metro-muted hover:bg-metro-surface-alt hover:text-metro-ink'
+                    }`}
+                  >
+                    <PanelTop className="w-4 h-4 text-metro-accent shrink-0" />
+                    <span>Fixed</span>
+                  </button>
+                  <button
+                    type="button"
+                    data-ui-id="toolbar-position-floating"
+                    onClick={() => onChangeToolbarPosition('floating')}
+                    aria-pressed={toolbarPosition === 'floating'}
+                    title="Float reader toolbar over bottom of PDF"
+                    className={`h-10 px-3 border rounded-[2px] flex items-center justify-center gap-2 text-xs font-semibold cursor-pointer ${
+                      toolbarPosition === 'floating'
+                        ? 'border-metro-accent bg-metro-accent-soft text-metro-ink'
+                        : 'border-metro-border bg-metro-surface text-metro-muted hover:bg-metro-surface-alt hover:text-metro-ink'
+                    }`}
+                  >
+                    <Layers2 className="w-4 h-4 text-metro-accent shrink-0" />
+                    <span>Floating</span>
+                  </button>
+                </div>
+              </div>
+            )}
 
             {/* Master AI Features Toggle */}
             <div className="border-t border-metro-border pt-3 space-y-2">
@@ -461,14 +756,16 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               )}
             </div>
 
-            <div className="border-t border-metro-border pt-3 space-y-3">
-              {/* App Theme (workspace UI only) */}
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-metro-ink">
-                  <Palette className="w-3.5 h-3.5 text-metro-muted" />
-                  <span>App</span>
-                </div>
-                <div className="grid grid-cols-3 gap-1.5">
+            <div className="border-t border-metro-border pt-3 space-y-2">
+              <div className="flex items-center gap-1.5 text-xs font-semibold text-metro-ink">
+                <Palette className="w-3.5 h-3.5 text-metro-muted" />
+                <span>Theme</span>
+              </div>
+
+              {/* Compact App theme strip */}
+              <div className="flex items-center gap-2">
+                <span className="w-9 text-[10.5px] font-medium text-metro-muted shrink-0">App</span>
+                <div className="flex-1 grid grid-cols-3 gap-1">
                   {APP_THEMES.map((t) => {
                     const Icon = t.icon;
                     const active = theme === t.id;
@@ -479,39 +776,34 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         data-ui-id={`app-theme-${t.id}`}
                         onClick={() => onChangeTheme(t.id)}
                         aria-pressed={active}
-                        className={`px-2 py-2 border rounded-[2px] flex flex-col items-center gap-1.5 cursor-pointer ${
+                        title={`App theme: ${t.label}`}
+                        className={`h-8 px-1.5 border rounded-[2px] flex items-center justify-center gap-1 text-[11px] font-semibold whitespace-nowrap cursor-pointer ${
                           active
-                            ? 'border-metro-accent bg-metro-accent-soft'
-                            : 'border-metro-border bg-metro-surface hover:bg-metro-surface-alt'
+                            ? 'border-metro-accent bg-metro-accent-soft text-metro-ink'
+                            : 'border-metro-border bg-metro-surface text-metro-muted hover:bg-metro-surface-alt hover:text-metro-ink'
                         }`}
                       >
-                        <div className="flex items-center gap-1 text-[11.5px] font-semibold text-metro-ink whitespace-nowrap">
-                          <Icon className="w-3.5 h-3.5 text-metro-accent shrink-0" />
-                          <span>{t.label}</span>
-                        </div>
-                        <div className="flex items-center gap-1">
-                          {t.swatches.map((hex) => (
-                            <span
-                              key={hex}
-                              className="w-3 h-2 border border-metro-border/80"
-                              style={{ backgroundColor: hex }}
-                            />
-                          ))}
-                        </div>
+                        <Icon className="w-3 h-3 text-metro-accent shrink-0" />
+                        <span>{t.id === 'true-black-oled' ? 'OLED' : t.label}</span>
+                        <span
+                          className="w-2 h-2 rounded-full border border-metro-border/70 shrink-0"
+                          style={{ backgroundColor: t.swatches[0] }}
+                          aria-hidden="true"
+                        />
                       </button>
                     );
                   })}
                 </div>
               </div>
 
-              {/* Page Theme (PDF paper tint only, independent of App Theme) */}
-              <div className="space-y-1.5">
-                <div className="flex items-center gap-1.5 text-xs font-semibold text-metro-ink">
-                  <FileText className="w-3.5 h-3.5 text-metro-muted" />
-                  <span>Page</span>
-                </div>
-                <div className="grid grid-cols-4 gap-1.5">
-                  {PAGE_THEMES_LIGHT.map((pt) => {
+              {/* Single-row Page paper strip */}
+              <div className="flex items-center gap-2">
+                <span className="w-9 text-[10.5px] font-medium text-metro-muted shrink-0 inline-flex items-center gap-1">
+                  <FileText className="w-3 h-3" />
+                  <span>Pg</span>
+                </span>
+                <div className="flex-1 grid grid-cols-7 gap-1">
+                  {[...PAGE_THEMES_LIGHT, ...PAGE_THEMES_DARK].map((pt) => {
                     const active = pageTheme === pt.id;
                     return (
                       <button
@@ -520,64 +812,48 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         data-ui-id={`page-theme-${pt.id}`}
                         onClick={() => onChangePageTheme(pt.id)}
                         aria-pressed={active}
-                        className={`p-1.5 border rounded-[2px] flex flex-col items-center gap-1 cursor-pointer ${
+                        title={`Page: ${pt.label}`}
+                        aria-label={`Page theme: ${pt.label}`}
+                        style={{
+                          backgroundColor: pt.bg,
+                          color: pt.ink,
+                          borderColor: active ? undefined : pt.border,
+                        }}
+                        className={`h-8 border rounded-[2px] flex items-center justify-center font-serif text-[11px] font-bold cursor-pointer ${
                           active
-                            ? 'border-metro-accent ring-1 ring-metro-accent bg-metro-accent-soft'
-                            : 'border-metro-border bg-metro-surface hover:bg-metro-surface-alt'
+                            ? 'border-metro-accent ring-1 ring-metro-accent'
+                            : 'hover:opacity-90'
                         }`}
                       >
-                        <span
-                          className="w-full h-8 border flex items-center justify-center font-serif text-xs font-semibold rounded-[1px]"
-                          style={{
-                            backgroundColor: pt.bg,
-                            color: pt.ink,
-                            borderColor: pt.border,
-                          }}
-                        >
-                          Aa
-                        </span>
-                        <span className="text-[10.5px] font-medium text-metro-ink whitespace-nowrap">
-                          {pt.label}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-                <div className="grid grid-cols-3 gap-1.5">
-                  {PAGE_THEMES_DARK.map((pt) => {
-                    const active = pageTheme === pt.id;
-                    return (
-                      <button
-                        key={pt.id}
-                        type="button"
-                        data-ui-id={`page-theme-${pt.id}`}
-                        onClick={() => onChangePageTheme(pt.id)}
-                        aria-pressed={active}
-                        className={`p-1.5 border rounded-[2px] flex flex-col items-center gap-1 cursor-pointer ${
-                          active
-                            ? 'border-metro-accent ring-1 ring-metro-accent bg-metro-accent-soft'
-                            : 'border-metro-border bg-metro-surface hover:bg-metro-surface-alt'
-                        }`}
-                      >
-                        <span
-                          className="w-full h-8 border flex items-center justify-center font-serif text-xs font-semibold rounded-[1px]"
-                          style={{
-                            backgroundColor: pt.bg,
-                            color: pt.ink,
-                            borderColor: pt.border,
-                          }}
-                        >
-                          Aa
-                        </span>
-                        <span className="text-[10.5px] font-medium text-metro-ink whitespace-nowrap">
-                          {pt.label}
-                        </span>
+                        Aa
                       </button>
                     );
                   })}
                 </div>
               </div>
             </div>
+
+            {onOpenTagManager && (
+              <div className="border-t border-metro-border pt-3">
+                <button
+                  type="button"
+                  data-ui-id="btn-open-tag-manager"
+                  onClick={() => {
+                    onClose();
+                    onOpenTagManager();
+                  }}
+                  className="w-full h-9 px-3 border border-metro-border bg-metro-surface hover:border-metro-accent text-metro-ink rounded-[2px] flex items-center justify-between text-xs font-semibold cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <Tag className="w-3.5 h-3.5 text-metro-accent shrink-0" />
+                    <span>Manage Tags</span>
+                  </span>
+                  <span className="text-[10px] font-mono tabular-nums text-metro-muted">
+                    {tagCount}
+                  </span>
+                </button>
+              </div>
+            )}
 
             {pluginContext && (
               <div className="border-t border-metro-border pt-3 space-y-2">
@@ -591,32 +867,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            <div className="border-t border-metro-border pt-3 flex items-center justify-end">
-              <button
-                type="button"
-                onClick={() => {
-                  onResetDemoCorpus();
-                  onClose();
-                }}
-                title="Restore built-in sample PDFs"
-                aria-label="Restore built-in sample PDFs"
-                className="h-8 px-3 border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt text-xs font-medium rounded-[2px] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
-              >
-                <RotateCcw className="w-3.5 h-3.5" />
-                <span>Samples</span>
-              </button>
+            <div className="border-t border-metro-border pt-3 space-y-2.5">
+              <PWAInstallButton />
+              <div className="flex items-center justify-end">
+                <button
+                  type="button"
+                  onClick={() => {
+                    onResetDemoCorpus();
+                    onClose();
+                  }}
+                  title="Restore built-in sample PDFs"
+                  aria-label="Restore built-in sample PDFs"
+                  className="h-8 px-3 border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt text-xs font-medium rounded-[2px] flex items-center gap-1.5 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Samples</span>
+                </button>
+              </div>
             </div>
           </div>
         ) : (
           <div className="p-4 space-y-3.5 max-h-[76dvh] overflow-y-auto">
+            {/* Basics | Advanced Tier Toggle + Reset */}
             <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 text-[11px] font-mono text-metro-muted">
-                <kbd className="px-1.5 py-0.5 border border-metro-border bg-metro-surface rounded-[2px] text-metro-ink">
-                  Esc
-                </kbd>
-                <kbd className="px-1.5 py-0.5 border border-metro-border bg-metro-surface rounded-[2px] text-metro-ink">
-                  ⌫
-                </kbd>
+              <div
+                role="tablist"
+                aria-label="Shortcut tier"
+                className="flex-1 grid grid-cols-2 border border-metro-border bg-metro-surface rounded-[2px] overflow-hidden"
+              >
+                {(['basics', 'advanced'] as const).map((tier, idx) => {
+                  const active = shortcutTier === tier;
+                  return (
+                    <button
+                      key={tier}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      data-ui-id={`shortcuts-tier-${tier}`}
+                      onClick={() => {
+                        setRecordingId(null);
+                        setShortcutTier(tier);
+                      }}
+                      className={`h-7 text-xs font-semibold capitalize cursor-pointer ${
+                        idx > 0 ? 'border-l border-metro-border' : ''
+                      } ${
+                        active
+                          ? 'bg-metro-accent text-metro-accent-ink'
+                          : 'text-metro-muted hover:text-metro-ink'
+                      }`}
+                    >
+                      {tier}
+                    </button>
+                  );
+                })}
               </div>
               <button
                 type="button"
@@ -632,6 +935,20 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
             </div>
 
+            <div className="flex items-center justify-between text-[10.5px] font-mono text-metro-muted">
+              <span>Click any key to rebind</span>
+              <span className="flex items-center gap-1">
+                <kbd className="px-1 py-0.5 border border-metro-border bg-metro-surface rounded-[2px] text-metro-ink">
+                  Esc
+                </kbd>
+                cancel
+                <kbd className="px-1 py-0.5 border border-metro-border bg-metro-surface rounded-[2px] text-metro-ink ml-1">
+                  ⌫
+                </kbd>
+                clear
+              </span>
+            </div>
+
             {conflictBindings.size > 0 && (
               <div className="px-2.5 py-1.5 border border-amber-500/70 bg-amber-500/10 text-[11px] text-metro-ink rounded-[2px] flex items-center gap-1.5">
                 <AlertTriangle className="w-3.5 h-3.5 text-amber-500 shrink-0" />
@@ -639,11 +956,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </div>
             )}
 
-            {SHORTCUT_GROUPS.map((group) => {
-              const items = SHORTCUT_ACTION_META.filter((a) => a.group === group);
+            {/* Keyboard Shortcuts for active tier */}
+            {SHORTCUT_GROUPS_BY_TIER[shortcutTier].map((group) => {
+              const items = SHORTCUT_ACTION_META.filter(
+                (a) => a.tier === shortcutTier && a.group === group
+              );
+              if (items.length === 0) return null;
               return (
                 <div key={group} className="space-y-1.5">
-                  <div className="text-[11px] font-semibold text-metro-muted">
+                  <div className="text-[11px] font-semibold text-metro-muted uppercase tracking-wide">
                     {group}
                   </div>
                   <div className="border border-metro-border rounded-[2px] divide-y divide-metro-border bg-metro-surface">
@@ -656,7 +977,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       return (
                         <div
                           key={item.id}
-                          className="px-3 py-2 flex items-center justify-between gap-3"
+                          className="px-3 py-1.5 flex items-center justify-between gap-3"
                         >
                           <span className="text-xs text-metro-ink truncate">{item.label}</span>
                           <button
@@ -683,6 +1004,26 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 </div>
               );
             })}
+
+            {/* Mouse & Trackpad Shortcuts for active tier */}
+            <div className="space-y-1.5 pt-2 border-t border-metro-border">
+              <div className="text-[11px] font-semibold text-metro-muted uppercase tracking-wide">
+                Mouse & Trackpad
+              </div>
+              <div className="border border-metro-border rounded-[2px] divide-y divide-metro-border bg-metro-surface">
+                {MOUSE_SHORTCUT_META.filter((m) => m.tier === shortcutTier).map((m) => (
+                  <div
+                    key={m.id}
+                    className="px-3 py-1.5 flex items-center justify-between gap-3"
+                  >
+                    <span className="text-xs text-metro-ink truncate">{m.action}</span>
+                    <span className="text-[10px] font-mono text-metro-muted border border-metro-border bg-metro-bg px-1.5 py-0.5 rounded-[2px] whitespace-nowrap shrink-0">
+                      {m.gesture}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
           </div>
         )}
       </div>

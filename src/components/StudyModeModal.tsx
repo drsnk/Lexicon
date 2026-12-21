@@ -26,18 +26,26 @@ import {
   BookOpen,
 } from 'lucide-react';
 import {
+  DEFAULT_SHORTCUTS,
   formatIntervalLabel,
   getStudyPageInfo,
   type FlashcardRecord,
   type FlashcardType,
+  type KeyboardShortcutsConfig,
   type LexiconDocument,
   type SrsRating,
 } from '../db/schema';
 import { getCardTargetIndices } from '../utils/flashcardUtils';
+import {
+  cardMatchesDeckFilter,
+  collectAllDeckPaths,
+  DEFAULT_DECK_FILTER,
+} from '../utils/deckUtils';
+import { formatShortcutBinding, matchesShortcut } from '../utils/shortcuts';
 import { ClozeText, OcclusionImage } from './OcclusionImage';
 import { TagEditor } from './TagEditor';
 
-type CardTypeFilter = 'all' | 'qa' | 'cloze' | 'image' | 'image-occlusion';
+type CardTypeFilter = 'all' | 'qa' | 'cloze' | 'image-occlusion';
 type StudyScope = 'due' | 'new' | 'all';
 
 interface StudyModeModalProps {
@@ -53,6 +61,8 @@ interface StudyModeModalProps {
   onJumpToSource: (docId: string, page: number) => void;
   onToggleCardTag?: (cardId: string, tag: string) => void;
   workspaceTags?: string[];
+  savedDecks?: string[];
+  shortcuts?: KeyboardShortcutsConfig;
 }
 
 function shuffleArray<T>(list: T[]): T[] {
@@ -87,11 +97,15 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
   onJumpToSource,
   onToggleCardTag,
   workspaceTags = [],
+  savedDecks = [],
+  shortcuts,
 }) => {
+  const sc = shortcuts ?? DEFAULT_SHORTCUTS;
   const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(() => new Set());
   const [selectedTypes, setSelectedTypes] = useState<Set<CardTypeFilter>>(
     () => new Set(['all'])
   );
+  const [subDeckFilter, setSubDeckFilter] = useState<string>('all');
   const [tagFilter, setTagFilter] = useState<string>('all');
   const [scope, setScope] = useState<StudyScope>('all');
   const [shuffled, setShuffled] = useState(true);
@@ -197,13 +211,19 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
     }
   }, [tagFilter, cardTagOptions]);
 
+  const subDeckOptions = useMemo(
+    () => collectAllDeckPaths(cards, savedDecks),
+    [cards, savedDecks]
+  );
+
   const matchingCards = useMemo(() => {
     const now = Date.now();
     return cards.filter((c) => {
       if (selectedDocIds.size === 0 || !selectedDocIds.has(c.docId)) return false;
+      if (!cardMatchesDeckFilter(c, subDeckFilter)) return false;
       if (!selectedTypes.has('all')) {
         const normalizedType: CardTypeFilter =
-          c.type === 'table' ? 'qa' : c.type;
+          c.type === 'table' || c.type === 'image' ? 'qa' : c.type;
         if (!selectedTypes.has(normalizedType)) return false;
       }
       if (tagFilter !== 'all') {
@@ -217,14 +237,14 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
       return true;
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cards, selectedDocIds, selectedTypes, tagFilter, scope, shuffleNonce]);
+  }, [cards, selectedDocIds, subDeckFilter, selectedTypes, tagFilter, scope, shuffleNonce]);
 
   // Rebuild session queue whenever filters or shuffleNonce change
   const filterSignature = useMemo(() => {
     const docsKey = Array.from(selectedDocIds).sort().join(',');
     const typesKey = Array.from(selectedTypes).sort().join(',');
-    return `${docsKey}|${typesKey}|${tagFilter.toLowerCase()}|${scope}|${shuffled ? 1 : 0}|${shuffleNonce}`;
-  }, [selectedDocIds, selectedTypes, tagFilter, scope, shuffled, shuffleNonce]);
+    return `${docsKey}|${subDeckFilter.toLowerCase()}|${typesKey}|${tagFilter.toLowerCase()}|${scope}|${shuffled ? 1 : 0}|${shuffleNonce}`;
+  }, [selectedDocIds, subDeckFilter, selectedTypes, tagFilter, scope, shuffled, shuffleNonce]);
 
   useEffect(() => {
     if (!open) return;
@@ -287,6 +307,7 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
         return;
@@ -297,20 +318,24 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
         return;
       }
       if (!activeCard) return;
-      if (e.code === 'Space' && !cardRevealed) {
+      if (!cardRevealed && matchesShortcut(e, sc.revealCard)) {
         e.preventDefault();
         setCardRevealed(true);
-      } else if (
-        cardRevealed &&
-        ['Digit1', 'Digit2', 'Digit3', 'Digit4'].includes(e.code)
-      ) {
-        e.preventDefault();
-        handleRate((parseInt(e.code.replace('Digit', ''), 10) - 1) as SrsRating);
+      } else if (cardRevealed) {
+        let rating: SrsRating | null = null;
+        if (matchesShortcut(e, sc.rateAgain)) rating = 0;
+        else if (matchesShortcut(e, sc.rateHard)) rating = 1;
+        else if (matchesShortcut(e, sc.rateGood)) rating = 2;
+        else if (matchesShortcut(e, sc.rateEasy)) rating = 3;
+        if (rating !== null) {
+          e.preventDefault();
+          handleRate(rating);
+        }
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, activeCard, cardRevealed, handleRate, onClose]);
+  }, [open, activeCard, cardRevealed, handleRate, onClose, sc]);
 
   const toggleDeck = (docId: string) => {
     setSelectedDocIds((prev) => {
@@ -503,9 +528,8 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
               {(
                 [
                   { id: 'all' as CardTypeFilter, label: 'All types', icon: LayoutGrid },
-                  { id: 'qa' as CardTypeFilter, label: 'Front / Back', icon: FlipHorizontal2 },
+                  { id: 'qa' as CardTypeFilter, label: 'Card (Front/Back & Images)', icon: FlipHorizontal2 },
                   { id: 'cloze' as CardTypeFilter, label: 'Cloze', icon: TextCursorInput },
-                  { id: 'image' as CardTypeFilter, label: 'Image', icon: ImageIcon },
                   { id: 'image-occlusion' as CardTypeFilter, label: 'Occlusion', icon: ScanEye },
                 ] as const
               ).map((item, idx) => {
@@ -567,6 +591,55 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
               })}
             </div>
           </div>
+
+          {/* Row 2b: Card Deck / Subdeck Filter */}
+          {subDeckOptions.length > 0 && (
+            <div className="flex items-center gap-1 flex-wrap">
+              <button
+                type="button"
+                onClick={() => setSubDeckFilter('all')}
+                aria-pressed={subDeckFilter === 'all'}
+                className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
+                  subDeckFilter === 'all'
+                    ? 'bg-metro-ink text-metro-bg border-metro-ink font-semibold'
+                    : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink'
+                }`}
+              >
+                All Decks
+              </button>
+              <button
+                type="button"
+                onClick={() => setSubDeckFilter(DEFAULT_DECK_FILTER)}
+                aria-pressed={subDeckFilter === DEFAULT_DECK_FILTER}
+                className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
+                  subDeckFilter === DEFAULT_DECK_FILTER
+                    ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
+                    : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink'
+                }`}
+              >
+                General
+              </button>
+              {subDeckOptions.map((path) => {
+                const active = subDeckFilter.toLowerCase() === path.toLowerCase();
+                return (
+                  <button
+                    key={path}
+                    type="button"
+                    onClick={() => setSubDeckFilter(active ? 'all' : path)}
+                    aria-pressed={active}
+                    title={`Filter by ${path} (includes subdecks)`}
+                    className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
+                      active
+                        ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
+                        : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink hover:border-metro-accent'
+                    }`}
+                  >
+                    {path.split('::').join(' ▸ ')}
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {/* Row 3: Custom Tag Filter (only shown when cards have tags) */}
           {cardTagOptions.length > 0 && (
@@ -807,13 +880,13 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
                     <button
                       type="button"
                       onClick={() => setCardRevealed(true)}
-                      title="Show answer (Space)"
+                      title={`Show answer (${formatShortcutBinding(sc.revealCard)})`}
                       aria-label="Show answer"
                       className="flex-1 h-10 border border-metro-ink bg-metro-surface text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center gap-2 cursor-pointer"
                     >
                       <Eye className="w-4 h-4" />
                       <kbd className="text-[10px] font-mono text-metro-muted border border-metro-border px-1.5 py-0.5 rounded-[2px]">
-                        Space
+                        {formatShortcutBinding(sc.revealCard)}
                       </kbd>
                     </button>
                     {activeCard.type === 'image-occlusion' &&
@@ -898,10 +971,10 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
             <div className="grid grid-cols-4 gap-1.5">
               {(
                 [
-                  { rating: 0 as SrsRating, label: 'Again (1)', keycap: '1', icon: RotateCcw, tone: 'text-metro-danger' },
-                  { rating: 1 as SrsRating, label: 'Hard (2)', keycap: '2', icon: Minus, tone: 'text-metro-warn' },
-                  { rating: 2 as SrsRating, label: 'Good (3)', keycap: '3', icon: Check, tone: 'text-metro-accent' },
-                  { rating: 3 as SrsRating, label: 'Easy (4)', keycap: '4', icon: ChevronsUp, tone: 'text-metro-success' },
+                  { rating: 0 as SrsRating, label: `Again (${formatShortcutBinding(sc.rateAgain)})`, keycap: formatShortcutBinding(sc.rateAgain), icon: RotateCcw, tone: 'text-metro-danger' },
+                  { rating: 1 as SrsRating, label: `Hard (${formatShortcutBinding(sc.rateHard)})`, keycap: formatShortcutBinding(sc.rateHard), icon: Minus, tone: 'text-metro-warn' },
+                  { rating: 2 as SrsRating, label: `Good (${formatShortcutBinding(sc.rateGood)})`, keycap: formatShortcutBinding(sc.rateGood), icon: Check, tone: 'text-metro-accent' },
+                  { rating: 3 as SrsRating, label: `Easy (${formatShortcutBinding(sc.rateEasy)})`, keycap: formatShortcutBinding(sc.rateEasy), icon: ChevronsUp, tone: 'text-metro-success' },
                 ] as const
               ).map((btn) => {
                 const Icon = btn.icon;

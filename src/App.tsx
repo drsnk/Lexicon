@@ -4,6 +4,7 @@ import {
   clearInkStrokesOnPage,
   DEFAULT_SETTINGS,
   deleteDocument,
+  deleteDeckGlobally,
   deleteFlashcard,
   deleteFocusPin,
   deleteHighlight,
@@ -20,6 +21,7 @@ import {
   getPdfBlob,
   getStudyPageInfo,
   loadSettings,
+  renameDeckGlobally,
   saveDocument,
   saveFlashcard,
   saveFocusPin,
@@ -51,6 +53,7 @@ import {
   type StudyTag,
   type StylusDefaultMode,
   type TocItem,
+  type ToolbarPosition,
   type WritingConfig,
 } from './db/schema';
 import {
@@ -76,6 +79,14 @@ import {
   type FlashcardDraft,
 } from './utils/flashcardUtils';
 import { isEditableTarget, matchesShortcut } from './utils/shortcuts';
+import {
+  addSavedDeck,
+  DEFAULT_DECK_FILTER,
+  loadSavedDecks,
+  normalizeDeckPath,
+  removeSavedDeck,
+  renameSavedDeck,
+} from './utils/deckUtils';
 import { invalidateDocumentSearchCache } from './utils/documentSearch';
 import { getAIProvider, getAllAvailableLocalModels, type WebLLMProgress } from './ai/AIProvider';
 import type { RagSearchHit } from './workers/rag.worker';
@@ -83,21 +94,38 @@ import { TopUtilityBar } from './components/TopUtilityBar';
 import { LeftSidebar, type FlashcardPanelTab } from './components/LeftSidebar';
 import { CenterCanvas, type PageJumpRequest } from './components/CenterCanvas';
 import { RightCompanion, type CompanionTab } from './components/RightCompanion';
-import { PluginHost, PluginLauncherMenu } from './plugins/PluginHost';
+import { OfflineIndicator } from './components/OfflineIndicator';
+import { PluginHost } from './plugins/PluginHost';
+import { PinnedPluginStrip } from './plugins/PinnedPluginStrip';
 import {
   emitPluginEvent,
   loadEnabledPlugins,
-  loadPinnedPlugins,
-  onPluginEvent,
+  loadPluginPlacements,
   setPluginEnabled,
-  togglePluginPinned,
+  togglePluginPlacement,
 } from './plugins/registry';
-import type { PluginHostContext, PluginId } from './plugins/types';
+import {
+  deleteCustomPlugin,
+  loadCustomPlugins,
+  toggleCustomPluginEnabled,
+  type CustomPluginDefinition,
+} from './plugins/custom/storage';
+import type {
+  AnyPluginId,
+  PluginHostContext,
+  PluginId,
+  PluginPlacement,
+  PluginPlacementMap,
+} from './plugins/types';
 import { recordMaxPageVisited } from './plugins/bookmarks/storage';
 import { recordCardReview } from './plugins/study-timer/storage';
+import { recordReviewRating } from './plugins/review-analytics/storage';
+import { recordCardLapse } from './plugins/leech-manager/storage';
+import { applyCustomAppearance, loadCustomAppearance } from './plugins/custom-theme/storage';
+import { FocusRulerOverlay } from './plugins/focus-ruler/FocusRulerOverlay';
 
-const LibraryDrawer = React.lazy(() =>
-  import('./components/LibraryDrawer').then((m) => ({ default: m.LibraryDrawer }))
+const LibraryView = React.lazy(() =>
+  import('./components/LibraryView').then((m) => ({ default: m.LibraryView }))
 );
 const AIConfigModal = React.lazy(() =>
   import('./components/AIConfigModal').then((m) => ({ default: m.AIConfigModal }))
@@ -114,6 +142,12 @@ const StudyModeModal = React.lazy(() =>
 const SearchModal = React.lazy(() =>
   import('./components/SearchModal').then((m) => ({ default: m.SearchModal }))
 );
+const TagManagerModal = React.lazy(() =>
+  import('./components/TagManagerModal').then((m) => ({ default: m.TagManagerModal }))
+);
+const CustomPluginModal = React.lazy(() =>
+  import('./plugins/custom/CustomPluginModal').then((m) => ({ default: m.CustomPluginModal }))
+);
 
 export default function App() {
   const aiProvider = useMemo(() => getAIProvider(), []);
@@ -126,7 +160,7 @@ export default function App() {
   const [activeDocId, setActiveDocId] = useState<string | null>(null);
   const [currentPage, setCurrentPage] = useState(1);
 
-  // Panes & Resizable Splitters (Left = Flashcards Review & Create, Right = Optional Outline/Marks/Concepts Drawer)
+  // Panes & Resizable Splitters (Left = Flashcards Review & Create, Right = Optional Outline/Marks Drawer)
   const [leftPaneOpen, setLeftPaneOpen] = useState(true);
   const [rightPaneOpen, setRightPaneOpen] = useState(false);
   const [leftWidth, setLeftWidth] = useState(336);
@@ -145,16 +179,24 @@ export default function App() {
   const [toolsInfoOpen, setToolsInfoOpen] = useState(false);
   const [studyModeOpen, setStudyModeOpen] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [tagManagerOpen, setTagManagerOpen] = useState(false);
   const [enabledPlugins, setEnabledPlugins] = useState<Record<PluginId, boolean>>(() =>
     loadEnabledPlugins()
   );
-  const [pinnedPluginIds, setPinnedPluginIds] = useState<PluginId[]>(() =>
-    loadPinnedPlugins()
+  const [placements, setPlacements] = useState<PluginPlacementMap>(() => loadPluginPlacements());
+  const [customPlugins, setCustomPlugins] = useState<CustomPluginDefinition[]>(() =>
+    loadCustomPlugins()
   );
-  const [activePluginId, setActivePluginId] = useState<PluginId | null>(null);
-  const [pluginMenuOpen, setPluginMenuOpen] = useState(false);
-  const [timerBadge, setTimerBadge] = useState<string | null>(null);
+  const [customPluginModalOpen, setCustomPluginModalOpen] = useState(false);
+  const [editingCustomPlugin, setEditingCustomPlugin] = useState<CustomPluginDefinition | null>(
+    null
+  );
+  const [activePluginId, setActivePluginId] = useState<AnyPluginId | null>(null);
   const [allDeckCards, setAllDeckCards] = useState<FlashcardRecord[]>([]);
+
+  useEffect(() => {
+    applyCustomAppearance(loadCustomAppearance());
+  }, []);
 
   // Per-document persisted study data
   const [highlights, setHighlights] = useState<HighlightRecord[]>([]);
@@ -188,6 +230,8 @@ export default function App() {
   });
 
   const [flashcards, setFlashcards] = useState<FlashcardRecord[]>([]);
+  const [savedDecks, setSavedDecks] = useState<string[]>(() => loadSavedDecks());
+  const [selectedDeck, setSelectedDeck] = useState<string>('all');
   const [cardDraft, setCardDraft] = useState<FlashcardDraft>(() => createEmptyDraft(1, 'qa'));
   const [savedCardToast, setSavedCardToast] = useState<{
     cardId: string;
@@ -506,19 +550,6 @@ export default function App() {
     if (window.innerWidth < 768) setRightPaneOpen(false);
   }, []);
 
-  // Listen to optional live timer badge ticks (zero cost when timer plugin is idle/closed)
-  useEffect(() => {
-    return onPluginEvent('timer-tick', (payload) => {
-      if (!payload || !payload.running) {
-        setTimerBadge(null);
-        return;
-      }
-      const m = Math.floor(payload.remainingSec / 60);
-      const s = payload.remainingSec % 60;
-      setTimerBadge(`${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`);
-    });
-  }, []);
-
   // Load per-document highlights, focusPins, inkStrokes, and flashcards
   useEffect(() => {
     if (!activeDocId) {
@@ -689,6 +720,7 @@ export default function App() {
       if (activeDocId !== target.docId) {
         setActiveDocId(target.docId);
       }
+      setLibraryOpen(false);
       setCurrentPage(target.page);
       setPageJumpRequest({
         docId: target.docId,
@@ -999,6 +1031,7 @@ export default function App() {
         const firstNew = newlyAdded[0];
         setOpenDocIds((prev) => (prev.includes(firstNew.id) ? prev : [...prev, firstNew.id]));
         setActiveDocId(firstNew.id);
+        setLibraryOpen(false);
         setCurrentPage(firstNew.lastPage || 1);
         setPageJumpRequest({
           docId: firstNew.id,
@@ -1206,8 +1239,20 @@ export default function App() {
     [activeDoc, aiProvider, showSavedToast]
   );
 
+  const activeDeckPath = useMemo(() => {
+    if (selectedDeck === 'all' || selectedDeck === DEFAULT_DECK_FILTER) return undefined;
+    return normalizeDeckPath(selectedDeck) || undefined;
+  }, [selectedDeck]);
+
+  const appendCardToState = useCallback((card: FlashcardRecord) => {
+    setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+    setAllDeckCards((prev) =>
+      prev.length > 0 ? [card, ...prev].sort((a, b) => a.dueDate - b.dueDate) : prev
+    );
+  }, []);
+
   // Streamlined, zero-interruption Front / Back text capture:
-  // Tap Front on one passage, keep reading, tap Back on the answer -> auto-saves card!
+  // Tap Front on one passage, keep reading, tap Back on the answer -> auto-saves unified Card!
   const handleCaptureTextToFront = useCallback(
     async (text: string, page: number, rects: NormalizedRect[]) => {
       if (!activeDoc) return;
@@ -1217,23 +1262,29 @@ export default function App() {
       const hasStagedBack =
         !cardDraft.editingCardId &&
         (cardDraft.back.trim().length > 0 ||
+          Boolean(cardDraft.backImageDataUrl) ||
           (Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'back'));
 
       if (hasStagedBack) {
-        const isImageBack = Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'back';
+        const isLegacyBackImage =
+          Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'back';
+        const deck = normalizeDeckPath(cardDraft.deck) || activeDeckPath;
         const now = Date.now();
         const card: FlashcardRecord = {
           id: `fc-qa-${now}-${Math.random().toString(36).slice(2, 5)}`,
           docId: activeDoc.id,
           page,
-          type: isImageBack ? 'image' : 'qa',
+          type: 'qa',
           front: clean,
-          back: cardDraft.back.trim() || 'See image',
+          back: cardDraft.back.trim(),
           sourceQuote: clean,
           bbox: rects[0] ?? cardDraft.bbox,
-          imageDataUrl: cardDraft.imageDataUrl,
-          imageSide: isImageBack ? 'back' : undefined,
-          tags: [],
+          imageDataUrl: isLegacyBackImage ? undefined : cardDraft.imageDataUrl,
+          imageSide: !isLegacyBackImage && cardDraft.imageDataUrl ? 'front' : undefined,
+          backImageDataUrl:
+            cardDraft.backImageDataUrl || (isLegacyBackImage ? cardDraft.imageDataUrl : undefined),
+          tags: cardDraft.tags ?? [],
+          deck,
           interval: 1,
           repetitions: 0,
           easeFactor: 2.5,
@@ -1242,26 +1293,23 @@ export default function App() {
           createdAt: now,
         };
         await saveFlashcard(card);
-        setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+        if (deck) setSavedDecks(addSavedDeck(deck));
+        appendCardToState(card);
         setCardDraft(createEmptyDraft(page, 'qa'));
-        showSavedToast(
-          card.id,
-          isImageBack ? 'Image card' : 'Front/Back card',
-          getStudyPageInfo(activeDoc, page).label
-        );
+        showSavedToast(card.id, 'Card', getStudyPageInfo(activeDoc, page).label);
         return;
       }
 
       setCardDraft((prev) => ({
         ...prev,
-        type: prev.type === 'cloze' || prev.type === 'image-occlusion' ? 'qa' : prev.type,
+        type: 'qa',
         front: clean,
         sourceQuote: prev.sourceQuote || clean,
         page,
         bbox: rects[0] ?? prev.bbox,
       }));
     },
-    [activeDoc, cardDraft, showSavedToast]
+    [activeDeckPath, activeDoc, appendCardToState, cardDraft, showSavedToast]
   );
 
   const handleCaptureTextToBack = useCallback(
@@ -1273,24 +1321,27 @@ export default function App() {
       const hasStagedFront =
         !cardDraft.editingCardId &&
         (cardDraft.front.trim().length > 0 ||
-          (Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'front'));
+          (Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide !== 'back'));
 
       if (hasStagedFront) {
-        const isImageFront = Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'front';
+        const hasFrontImage = Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide !== 'back';
+        const deck = normalizeDeckPath(cardDraft.deck) || activeDeckPath;
         const now = Date.now();
         const targetPage = cardDraft.page || page;
         const card: FlashcardRecord = {
           id: `fc-qa-${now}-${Math.random().toString(36).slice(2, 5)}`,
           docId: activeDoc.id,
           page: targetPage,
-          type: isImageFront ? 'image' : 'qa',
-          front: cardDraft.front.trim() || 'Identify this figure',
+          type: 'qa',
+          front: cardDraft.front.trim(),
           back: clean,
           sourceQuote: cardDraft.sourceQuote || clean,
           bbox: cardDraft.bbox ?? rects[0],
-          imageDataUrl: cardDraft.imageDataUrl,
-          imageSide: isImageFront ? 'front' : undefined,
-          tags: [],
+          imageDataUrl: hasFrontImage ? cardDraft.imageDataUrl : undefined,
+          imageSide: hasFrontImage ? 'front' : undefined,
+          backImageDataUrl: cardDraft.backImageDataUrl,
+          tags: cardDraft.tags ?? [],
+          deck,
           interval: 1,
           repetitions: 0,
           easeFactor: 2.5,
@@ -1299,26 +1350,23 @@ export default function App() {
           createdAt: now,
         };
         await saveFlashcard(card);
-        setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+        if (deck) setSavedDecks(addSavedDeck(deck));
+        appendCardToState(card);
         setCardDraft(createEmptyDraft(page, 'qa'));
-        showSavedToast(
-          card.id,
-          isImageFront ? 'Image card' : 'Front/Back card',
-          getStudyPageInfo(activeDoc, targetPage).label
-        );
+        showSavedToast(card.id, 'Card', getStudyPageInfo(activeDoc, targetPage).label);
         return;
       }
 
       setCardDraft((prev) => ({
         ...prev,
-        type: prev.type === 'cloze' || prev.type === 'image-occlusion' ? 'qa' : prev.type,
+        type: 'qa',
         back: clean,
         sourceQuote: prev.sourceQuote || clean,
         page,
         bbox: prev.bbox ?? rects[0],
       }));
     },
-    [activeDoc, cardDraft, showSavedToast]
+    [activeDeckPath, activeDoc, appendCardToState, cardDraft, showSavedToast]
   );
 
   // Instant 1-tap Cloze creation from PDF text selection (auto-expands short phrase into surrounding sentence)
@@ -1352,6 +1400,7 @@ export default function App() {
         sourceQuote: built.sourceQuote,
         bbox: rects[0],
         tags: [],
+        deck: activeDeckPath,
         interval: 1,
         repetitions: 0,
         easeFactor: 2.5,
@@ -1360,13 +1409,13 @@ export default function App() {
         createdAt: now,
       };
       await saveFlashcard(card);
-      setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+      appendCardToState(card);
       showSavedToast(card.id, 'Cloze card', getStudyPageInfo(activeDoc, page).label);
     },
-    [activeDoc, showSavedToast]
+    [activeDeckPath, activeDoc, appendCardToState, showSavedToast]
   );
 
-  // Save Image Flashcard directly from Unified Snip Studio without interrupting reading
+  // Save snipped image directly as a unified Card (front or back image) without interrupting reading
   const handleCreateImageCard = useCallback(
     async (payload: {
       page: number;
@@ -1380,18 +1429,21 @@ export default function App() {
     }) => {
       if (!activeDoc) return;
       const now = Date.now();
+      const isBack = payload.imageSide === 'back';
       const card: FlashcardRecord = {
-        id: `fc-img-${now}-${Math.random().toString(36).slice(2, 5)}`,
+        id: `fc-qa-${now}-${Math.random().toString(36).slice(2, 5)}`,
         docId: activeDoc.id,
         page: payload.page,
-        type: 'image',
-        front: payload.front.trim() || (payload.imageSide === 'front' ? 'Identify this figure' : ''),
-        back: payload.back.trim() || (payload.imageSide === 'back' ? 'Visual reference' : ''),
+        type: 'qa',
+        front: payload.front.trim(),
+        back: payload.back.trim(),
         sourceQuote: payload.sourceQuote || payload.front || payload.back,
         bbox: payload.bbox,
-        imageDataUrl: payload.imageDataUrl,
-        imageSide: payload.imageSide,
+        imageDataUrl: isBack ? undefined : payload.imageDataUrl,
+        imageSide: isBack ? undefined : 'front',
+        backImageDataUrl: isBack ? payload.imageDataUrl : undefined,
         tags: payload.tags ?? [],
+        deck: activeDeckPath,
         interval: 1,
         repetitions: 0,
         easeFactor: 2.5,
@@ -1400,10 +1452,10 @@ export default function App() {
         createdAt: now,
       };
       await saveFlashcard(card);
-      setFlashcards((prev) => [card, ...prev].sort((a, b) => a.dueDate - b.dueDate));
-      showSavedToast(card.id, 'Image card', getStudyPageInfo(activeDoc, payload.page).label);
+      appendCardToState(card);
+      showSavedToast(card.id, 'Card', getStudyPageInfo(activeDoc, payload.page).label);
     },
-    [activeDoc, showSavedToast]
+    [activeDeckPath, activeDoc, appendCardToState, showSavedToast]
   );
 
   // Attach snipped PDF image into active Create draft (Front or Back)
@@ -1415,15 +1467,39 @@ export default function App() {
       imageDataUrl: string;
       text: string;
     }) => {
-      setCardDraft((prev) => ({
-        ...prev,
-        type: prev.type === 'image-occlusion' ? 'image-occlusion' : 'image',
-        imageDataUrl: payload.imageDataUrl,
-        imageSide: payload.side,
-        page: payload.page,
-        bbox: payload.bbox,
-        sourceQuote: prev.sourceQuote || payload.text,
-      }));
+      setCardDraft((prev) => {
+        if (prev.type === 'qa' || prev.type === 'image') {
+          return {
+            ...prev,
+            type: 'qa',
+            ...(payload.side === 'back'
+              ? { backImageDataUrl: payload.imageDataUrl }
+              : { imageDataUrl: payload.imageDataUrl, imageSide: 'front' as const }),
+            page: payload.page,
+            bbox: payload.bbox,
+            sourceQuote: prev.sourceQuote || payload.text,
+          };
+        }
+        if (prev.type === 'cloze') {
+          return {
+            ...prev,
+            imageDataUrl: payload.imageDataUrl,
+            imageSide: payload.side,
+            page: payload.page,
+            bbox: payload.bbox,
+            sourceQuote: prev.sourceQuote || payload.text,
+          };
+        }
+        return {
+          ...prev,
+          type: 'image-occlusion',
+          imageDataUrl: payload.imageDataUrl,
+          imageSide: payload.side,
+          page: payload.page,
+          bbox: payload.bbox,
+          sourceQuote: prev.sourceQuote || payload.text,
+        };
+      });
     },
     []
   );
@@ -1463,6 +1539,7 @@ export default function App() {
         mode,
         sourcePinId: payload.sourcePinId,
         tags: payload.tags,
+        deck: activeDeckPath,
       });
 
       for (const c of created) {
@@ -1482,7 +1559,7 @@ export default function App() {
         created.map((c) => c.id)
       );
     },
-    [activeDoc, showSavedToast]
+    [activeDeckPath, activeDoc, showSavedToast]
   );
 
   // Save or update card from LeftSidebar Create/Edit composer
@@ -1496,8 +1573,11 @@ export default function App() {
         : undefined;
       const targetDocId = existing?.docId ?? activeDoc.id;
 
-      const resolvedType =
-        draft.type === 'qa' && draft.imageDataUrl ? 'image' : draft.type;
+      const resolvedType = draft.type === 'image' ? 'qa' : draft.type;
+      const cleanDeck = normalizeDeckPath(draft.deck);
+      if (cleanDeck) {
+        setSavedDecks(addSavedDeck(cleanDeck));
+      }
 
       let front = draft.front.trim();
       let back = draft.back.trim();
@@ -1505,9 +1585,6 @@ export default function App() {
       if (resolvedType === 'cloze') {
         const answers = extractClozeAnswers(front);
         if (!back && answers.length > 0) back = answers.join(' · ');
-      } else if (resolvedType === 'image') {
-        if (!front && draft.imageSide === 'front') front = 'Identify this figure';
-        if (!back && draft.imageSide === 'back') back = 'Visual reference';
       } else if (resolvedType === 'image-occlusion') {
         if (!front) front = `Occluded diagram (p. ${getStudyPageInfo(activeDoc, draft.page || currentPage).label})`;
       }
@@ -1527,6 +1604,7 @@ export default function App() {
           groups: draft.occlusionGroups,
           mode: draft.occlusionMode,
           tags: draft.tags,
+          deck: cleanDeck || undefined,
           now,
         });
         for (const c of created) {
@@ -1536,7 +1614,7 @@ export default function App() {
         setAllDeckCards((prev) =>
           prev.length > 0 ? [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate) : prev
         );
-        setCardDraft(createEmptyDraft(currentPage, draft.type));
+        setCardDraft(createEmptyDraft(currentPage, resolvedType));
         showSavedToast(
           created[0].id,
           created.length > 1 ? `${created.length} occlusion cards` : 'Occlusion card',
@@ -1570,11 +1648,13 @@ export default function App() {
         back,
         sourceQuote: draft.sourceQuote || front || back,
         bbox: draft.bbox,
-        imageDataUrl:
-          resolvedType === 'image' || resolvedType === 'image-occlusion'
-            ? draft.imageDataUrl
-            : undefined,
-        imageSide: resolvedType === 'image' ? draft.imageSide : undefined,
+        imageDataUrl: draft.imageDataUrl,
+        imageSide: draft.imageDataUrl
+          ? resolvedType === 'qa'
+            ? 'front'
+            : draft.imageSide
+          : undefined,
+        backImageDataUrl: resolvedType === 'qa' ? draft.backImageDataUrl : undefined,
         occlusionRects: resolvedType === 'image-occlusion' ? draft.occlusionRects : undefined,
         occlusionMode: resolvedType === 'image-occlusion' ? draft.occlusionMode : undefined,
         occlusionTargetIndex: safeTargetIdx,
@@ -1591,6 +1671,7 @@ export default function App() {
         occlusionGroupId: existing?.occlusionGroupId,
         sourcePinId: existing?.sourcePinId,
         tags: draft.tags ?? [],
+        deck: cleanDeck || undefined,
         interval: existing?.interval ?? 1,
         repetitions: existing?.repetitions ?? 0,
         easeFactor: existing?.easeFactor ?? 2.5,
@@ -1611,18 +1692,16 @@ export default function App() {
         const filtered = prev.filter((c) => c.id !== card.id);
         return [card, ...filtered].sort((a, b) => a.dueDate - b.dueDate);
       });
-      setCardDraft(createEmptyDraft(currentPage, draft.type));
+      setCardDraft(createEmptyDraft(currentPage, resolvedType));
       if (existing) {
         setFlashcardTab('review');
       }
       const typeLabel =
         resolvedType === 'cloze'
           ? 'Cloze card'
-          : resolvedType === 'image'
-          ? 'Image card'
           : resolvedType === 'image-occlusion'
           ? 'Occlusion card'
-          : 'Front/Back card';
+          : 'Card';
       showSavedToast(
         card.id,
         existing ? `Updated ${typeLabel}` : typeLabel,
@@ -1633,14 +1712,14 @@ export default function App() {
   );
 
   const handleStartEditCard = useCallback((card: FlashcardRecord) => {
+    // Open legacy 'image' cards in the unified Front/Back 'qa' Card composer
     const composerType: ComposerCardType =
       card.type === 'cloze'
         ? 'cloze'
-        : card.type === 'image'
-        ? 'image'
         : card.type === 'image-occlusion'
         ? 'image-occlusion'
         : 'qa';
+    const isLegacyBackImage = card.type === 'image' && card.imageSide === 'back';
     const targets = getCardTargetIndices(card);
     setCardDraft({
       editingCardId: card.id,
@@ -1650,8 +1729,9 @@ export default function App() {
       sourceQuote: card.sourceQuote,
       page: card.page,
       bbox: card.bbox,
-      imageDataUrl: card.imageDataUrl,
-      imageSide: card.imageSide ?? 'front',
+      imageDataUrl: isLegacyBackImage ? undefined : card.imageDataUrl,
+      imageSide: isLegacyBackImage ? 'front' : card.imageSide ?? 'front',
+      backImageDataUrl: isLegacyBackImage ? card.imageDataUrl : card.backImageDataUrl,
       occlusionRects: card.occlusionRects ?? [],
       occlusionLabels: card.occlusionLabels ?? [],
       occlusionGroups: normalizeOcclusionGroups(
@@ -1663,6 +1743,7 @@ export default function App() {
       occlusionTargetIndex: targets[0],
       occlusionTargetIndices: targets,
       tags: card.tags ? [...card.tags] : [],
+      deck: card.deck ?? '',
     });
     setLeftPaneOpen(true);
     setFlashcardTab('create');
@@ -1798,6 +1879,8 @@ export default function App() {
       };
       await saveFlashcard(updated);
       recordCardReview();
+      recordReviewRating(rating);
+      recordCardLapse(cardId, rating);
       emitPluginEvent('card-reviewed', { cardId, rating, ts: Date.now() });
       setFlashcards((prev) =>
         prev.some((c) => c.id === cardId)
@@ -2146,16 +2229,17 @@ export default function App() {
     if (leftPaneOpen && flashcardTab === 'create') return null;
     const hasFront =
       cardDraft.front.trim().length > 0 ||
-      (Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'front');
+      (Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide !== 'back');
     const hasBack =
       cardDraft.back.trim().length > 0 ||
+      Boolean(cardDraft.backImageDataUrl) ||
       (Boolean(cardDraft.imageDataUrl) && cardDraft.imageSide === 'back');
-    const hasImage = Boolean(cardDraft.imageDataUrl);
+    const hasImage = Boolean(cardDraft.imageDataUrl || cardDraft.backImageDataUrl);
     if (!hasFront && !hasBack && !hasImage) return null;
     const preview =
       cardDraft.front.trim() ||
       cardDraft.back.trim() ||
-      (hasImage ? `Snipped image (${cardDraft.imageSide})` : '');
+      (hasImage ? 'Snipped image' : '');
     return { hasFront, hasBack, hasImage, preview };
   }, [cardDraft, leftPaneOpen, flashcardTab]);
 
@@ -2176,33 +2260,32 @@ export default function App() {
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
       if (recordingShortcutRef.current) return;
+      // Escape returns from Library view back to active PDF when one is open
+      if (e.key === 'Escape' && libraryOpen && activeDocId) {
+        e.preventDefault();
+        setLibraryOpen(false);
+        return;
+      }
       // Do not hijack shortcuts while any modal dialog is open (except Escape handled by modals)
-      if (aiModalOpen || settingsOpen || toolsInfoOpen || libraryOpen || studyModeOpen) return;
+      if (aiModalOpen || settingsOpen || toolsInfoOpen || studyModeOpen || tagManagerOpen) return;
 
-      // Global document search shortcut (Ctrl/Cmd+F)
-      if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+      const sc = settings.shortcuts;
+
+      // Global search & command palette shortcuts (work even inside inputs when modifier is held)
+      if (matchesShortcut(e, sc.openSearch)) {
         e.preventDefault();
         setSearchOpen(true);
         return;
       }
 
-      // Global command palette shortcut (Ctrl/Cmd+K)
-      if (
-        enabledPlugins['command-palette'] &&
-        (e.ctrlKey || e.metaKey) &&
-        !e.altKey &&
-        !e.shiftKey &&
-        e.key.toLowerCase() === 'k'
-      ) {
+      if (enabledPlugins['command-palette'] && matchesShortcut(e, sc.openCommandPalette)) {
         e.preventDefault();
         setActivePluginId((cur) => (cur === 'command-palette' ? null : 'command-palette'));
-        setPluginMenuOpen(false);
         return;
       }
 
       if (isEditableTarget(e.target)) return;
 
-      const sc = settings.shortcuts;
       if (matchesShortcut(e, sc.toggleLeftPane)) {
         e.preventDefault();
         setLeftPaneOpen((v) => !v);
@@ -2253,10 +2336,21 @@ export default function App() {
         handleExplicitPageJump(Math.min(activeDoc.pageCount, currentPage + 1));
       } else if (matchesShortcut(e, sc.openLibrary)) {
         e.preventDefault();
-        setLibraryOpen(true);
+        if (activeDocId) setLibraryOpen((v) => !v);
       } else if (matchesShortcut(e, sc.openSettings)) {
         e.preventDefault();
         setSettingsOpen(true);
+      } else if (matchesShortcut(e, sc.openStudyMode)) {
+        e.preventDefault();
+        handleOpenStudyMode();
+      } else if (matchesShortcut(e, sc.newCard)) {
+        e.preventDefault();
+        setLeftPaneOpen(true);
+        setFlashcardTab('create');
+        setCardDraft(createEmptyDraft(currentPage, 'qa'));
+      } else if (matchesShortcut(e, sc.openTagManager)) {
+        e.preventDefault();
+        setTagManagerOpen(true);
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -2268,14 +2362,18 @@ export default function App() {
     toolsInfoOpen,
     libraryOpen,
     studyModeOpen,
+    tagManagerOpen,
     enabledPlugins,
     activeDoc,
+    activeDocId,
     currentPage,
     persistSettings,
     handleExplicitPageJump,
+    handleOpenStudyMode,
   ]);
 
   const refreshActiveWorkspace = useCallback(async () => {
+    setSavedDecks(loadSavedDecks());
     if (!activeDocId) {
       const all = await getAllFlashcards();
       setAllDeckCards(all);
@@ -2294,6 +2392,28 @@ export default function App() {
     setFlashcards(fcs);
     setAllDeckCards(all);
   }, [activeDocId]);
+
+  const handleCreateDeck = useCallback((deckPath: string) => {
+    setSavedDecks(addSavedDeck(deckPath));
+  }, []);
+
+  const handleRenameDeck = useCallback(
+    async (oldPath: string, newPath: string) => {
+      await renameDeckGlobally(oldPath, newPath);
+      setSavedDecks(renameSavedDeck(oldPath, newPath));
+      await refreshActiveWorkspace();
+    },
+    [refreshActiveWorkspace]
+  );
+
+  const handleDeleteDeck = useCallback(
+    async (deckPath: string) => {
+      await deleteDeckGlobally(deckPath);
+      setSavedDecks(removeSavedDeck(deckPath));
+      await refreshActiveWorkspace();
+    },
+    [refreshActiveWorkspace]
+  );
 
   const pluginContext = useMemo<PluginHostContext>(
     () => ({
@@ -2320,6 +2440,7 @@ export default function App() {
         const restored = page ?? docLastPagesRef.current.get(docId) ?? target?.lastPage ?? 1;
         setPageJumpRequest(null);
         setActiveDocId(docId);
+        setLibraryOpen(false);
         setCurrentPage(restored);
       },
       jumpToTarget: handleJumpToTarget,
@@ -2332,8 +2453,18 @@ export default function App() {
       openSearch: () => setSearchOpen(true),
       openStudyMode: handleOpenStudyMode,
       openSettings: () => setSettingsOpen(true),
+      openTagManager: () => setTagManagerOpen(true),
       openPlugin: (id) => {
-        if (enabledPlugins[id]) setActivePluginId(id);
+        if (id.startsWith('custom:')) {
+          const rawId = id.slice('custom:'.length);
+          if (customPlugins.some((p) => p.id === rawId && p.enabled)) {
+            setActivePluginId((cur) => (cur === id ? null : id));
+          }
+          return;
+        }
+        if (enabledPlugins[id as PluginId]) {
+          setActivePluginId((cur) => (cur === id ? null : id));
+        }
       },
       closePlugin: () => setActivePluginId(null),
       refreshWorkspace: refreshActiveWorkspace,
@@ -2355,6 +2486,7 @@ export default function App() {
       persistSettings,
       handleOpenStudyMode,
       enabledPlugins,
+      customPlugins,
       refreshActiveWorkspace,
     ]
   );
@@ -2370,29 +2502,22 @@ export default function App() {
         readerMode={settings.readerMode}
         leftPaneOpen={leftPaneOpen}
         rightPaneOpen={rightPaneOpen}
+        libraryOpen={libraryOpen || !activeDocId}
         aiEnabled={aiEnabled}
         aiEngineLabel={aiEngineLabel}
         aiIsCloud={aiIsCloud}
         aiIsWebLLM={aiIsWebLLM}
         totalDueCount={flashcards.filter((c) => c.dueDate <= Date.now()).length}
-        onOpenLibrary={() => setLibraryOpen(true)}
+        onOpenLibrary={() => {
+          if (activeDocId) setLibraryOpen((v) => !v);
+        }}
         onToggleLeftPane={() => setLeftPaneOpen((v) => !v)}
         onToggleRightPane={() => setRightPaneOpen((v) => !v)}
         onOpenStudyMode={handleOpenStudyMode}
         searchOpen={searchOpen}
         onToggleSearch={() => setSearchOpen((v) => !v)}
-        pluginsMenuOpen={pluginMenuOpen}
-        hasActivePlugin={Boolean(activePluginId)}
-        activePluginId={activePluginId}
-        pinnedPluginIds={pinnedPluginIds}
-        enabledPlugins={enabledPlugins}
-        timerBadge={timerBadge}
-        onTogglePluginsMenu={() => setPluginMenuOpen((v) => !v)}
-        onOpenPlugin={(id) => {
-          setPluginMenuOpen(false);
-          setActivePluginId((cur) => (cur === id ? null : id));
-        }}
         onSelectDocTab={(docId) => {
+          setLibraryOpen(false);
           if (docId === activeDocId) return;
           flushPendingLastPage();
           const target = documents.find((d) => d.id === docId);
@@ -2434,6 +2559,16 @@ export default function App() {
           setAiModalOpen(true);
         }}
         onOpenSettings={() => setSettingsOpen(true)}
+        pinnedPluginsSlot={
+          <PinnedPluginStrip
+            placement="tabbar"
+            placements={placements}
+            enabledPlugins={enabledPlugins}
+            customPlugins={customPlugins}
+            activePluginId={activePluginId}
+            onOpenPlugin={pluginContext.openPlugin}
+          />
+        }
       />
 
       {booting ? (
@@ -2441,7 +2576,7 @@ export default function App() {
           <div className="border border-metro-border bg-metro-surface px-5 py-4 text-xs font-mono text-metro-ink space-y-1">
             <div className="font-semibold">Initializing Lexicon Local Workspace</div>
             <div className="text-metro-muted">
-              Loading IndexedDB corpus, text-matched study outlines, and concept graph...
+              Loading IndexedDB corpus and text-matched study outlines...
             </div>
           </div>
         </div>
@@ -2480,8 +2615,17 @@ export default function App() {
                 onSplitOcclusionCard={handleSplitOcclusionCard}
                 onToggleCardTag={handleToggleCardTag}
                 workspaceTags={workspaceTags}
+                shortcuts={settings.shortcuts}
+                savedDecks={savedDecks}
+                selectedDeck={selectedDeck}
+                onSelectDeck={setSelectedDeck}
+                onCreateDeck={handleCreateDeck}
+                onRenameDeck={handleRenameDeck}
+                onDeleteDeck={handleDeleteDeck}
                 shortcutsPaused={
                   searchOpen ||
+                  tagManagerOpen ||
+                  customPluginModalOpen ||
                   Boolean(activePluginId) ||
                   studyModeOpen ||
                   settingsOpen ||
@@ -2503,13 +2647,53 @@ export default function App() {
             </>
           )}
 
-          {/* PANE 2: CENTER VIRTUALIZED PDF READER + SELECTION TOOLS + STYLUS ANNOTATIONS */}
-          <CenterCanvas
-            doc={activeDoc}
+          {/* PANE 2: INTEGRATED LIBRARY VIEW (when toggled or all tabs closed) OR VIRTUALIZED PDF READER */}
+          {(libraryOpen || !activeDocId) && (
+            <Suspense fallback={null}>
+              <LibraryView
+                documents={documents}
+                openDocIds={openDocIds}
+                activeDocId={activeDocId}
+                activeDocTitle={activeDoc?.title}
+                importing={importingPdf}
+                importStatus={importStatus}
+                importError={importError}
+                canReturnToReader={Boolean(activeDocId)}
+                onReturnToReader={() => setLibraryOpen(false)}
+                onImportFiles={handleImportFiles}
+                onOpenDocument={(docId) => {
+                  setLibraryOpen(false);
+                  if (docId === activeDocId) return;
+                  flushPendingLastPage();
+                  if (!openDocIds.includes(docId)) {
+                    setOpenDocIds((prev) => [...prev, docId]);
+                  }
+                  const target = documents.find((d) => d.id === docId);
+                  const restoredPage = docLastPagesRef.current.get(docId) ?? target?.lastPage ?? 1;
+                  setPageJumpRequest(null);
+                  setActiveDocId(docId);
+                  setCurrentPage(restoredPage);
+                }}
+                onDeleteDocument={handleDeleteDocument}
+              />
+            </Suspense>
+          )}
+
+          {activeDocId && (
+            <div
+              className={
+                libraryOpen
+                  ? 'hidden'
+                  : 'flex-1 min-w-0 h-full flex overflow-hidden'
+              }
+            >
+              <CenterCanvas
+                doc={activeDoc}
             aiEnabled={aiEnabled}
             currentPage={currentPage}
             pageCount={activeDoc?.pageCount ?? 0}
             readerMode={settings.readerMode}
+            toolbarPosition={settings.toolbarPosition ?? 'fixed'}
             zoom={settings.zoom}
             fitToWidth={settings.fitToWidth}
             pageCrop={settings.pageCrop}
@@ -2577,9 +2761,22 @@ export default function App() {
             onSelectionAiMakeCard={handleSelectionAiMakeCard}
             onSwipeEdgeLeft={() => setLeftPaneOpen(true)}
             onSwipeEdgeRight={() => setRightPaneOpen(true)}
-          />
+            toolbarPluginsSlot={
+              <PinnedPluginStrip
+                placement="toolbar"
+                placements={placements}
+                enabledPlugins={enabledPlugins}
+                customPlugins={customPlugins}
+                activePluginId={activePluginId}
+                onOpenPlugin={pluginContext.openPlugin}
+                compact
+              />
+            }
+              />
+            </div>
+          )}
 
-          {/* PANE 3: OPTIONAL RIGHT STUDY DRAWER (OUTLINE, MARKS, CONCEPTS) */}
+          {/* PANE 3: OPTIONAL RIGHT STUDY DRAWER (OUTLINE & MARKS) */}
           {rightPaneOpen && (
             <>
               <div
@@ -2617,31 +2814,6 @@ export default function App() {
 
       {/* Drawers & Modals (code-split & loaded on demand) */}
       <Suspense fallback={null}>
-        {libraryOpen && (
-          <LibraryDrawer
-            open={libraryOpen}
-            documents={documents}
-            activeDocId={activeDocId}
-            importing={importingPdf}
-            importStatus={importStatus}
-            importError={importError}
-            onClose={() => setLibraryOpen(false)}
-            onImportFiles={handleImportFiles}
-            onOpenDocument={(docId) => {
-              if (docId === activeDocId) return;
-              flushPendingLastPage();
-              if (!openDocIds.includes(docId)) {
-                setOpenDocIds((prev) => [...prev, docId]);
-              }
-              const target = documents.find((d) => d.id === docId);
-              const restoredPage = docLastPagesRef.current.get(docId) ?? target?.lastPage ?? 1;
-              setPageJumpRequest(null);
-              setActiveDocId(docId);
-              setCurrentPage(restoredPage);
-            }}
-            onDeleteDocument={handleDeleteDocument}
-          />
-        )}
 
         {aiEnabled && aiModalOpen && (
           <AIConfigModal
@@ -2670,6 +2842,7 @@ export default function App() {
             theme={settings.theme}
             pageTheme={settings.pageTheme}
             stylusDefaultMode={settings.writing.stylusDefaultMode ?? 'annotate'}
+            toolbarPosition={settings.toolbarPosition ?? 'fixed'}
             shortcuts={settings.shortcuts}
             aiEnabled={aiEnabled}
             aiEngineLabel={aiEngineLabel}
@@ -2682,6 +2855,9 @@ export default function App() {
                 ...settings,
                 writing: { ...settings.writing, stylusDefaultMode },
               })
+            }
+            onChangeToolbarPosition={(toolbarPosition: ToolbarPosition) =>
+              persistSettings({ ...settings, toolbarPosition })
             }
             onChangeShortcuts={(shortcuts: KeyboardShortcutsConfig) =>
               persistSettings({ ...settings, shortcuts })
@@ -2710,11 +2886,34 @@ export default function App() {
                 setActivePluginId(null);
               }
             }}
-            pinnedPluginIds={pinnedPluginIds}
-            onTogglePinPlugin={(id) => {
-              setPinnedPluginIds(togglePluginPinned(id));
+            placements={placements}
+            onTogglePluginPlacement={(id: string, target: PluginPlacement) => {
+              setPlacements(togglePluginPlacement(id, target));
+            }}
+            customPlugins={customPlugins}
+            onOpenAddCustomPlugin={() => {
+              setEditingCustomPlugin(null);
+              setCustomPluginModalOpen(true);
+            }}
+            onEditCustomPlugin={(plugin) => {
+              setEditingCustomPlugin(plugin);
+              setCustomPluginModalOpen(true);
+            }}
+            onToggleCustomPlugin={(id, enabled) => {
+              setCustomPlugins(toggleCustomPluginEnabled(id, enabled));
+              if (!enabled && activePluginId === `custom:${id}`) {
+                setActivePluginId(null);
+              }
+            }}
+            onDeleteCustomPlugin={(id) => {
+              setCustomPlugins(deleteCustomPlugin(id));
+              if (activePluginId === `custom:${id}`) {
+                setActivePluginId(null);
+              }
             }}
             pluginContext={pluginContext}
+            tagCount={workspaceTags.length}
+            onOpenTagManager={() => setTagManagerOpen(true)}
             onResetDemoCorpus={async () => {
               const seeded = await seedDemoCorpus();
               const refreshed = await getAllDocuments();
@@ -2754,6 +2953,8 @@ export default function App() {
             onSplitCard={handleSplitOcclusionCard}
             onToggleCardTag={handleToggleCardTag}
             workspaceTags={workspaceTags}
+            savedDecks={savedDecks}
+            shortcuts={settings.shortcuts}
             onEditCard={(card) => {
               setStudyModeOpen(false);
               if (card.docId !== activeDocId) {
@@ -2790,18 +2991,27 @@ export default function App() {
             onJumpToResult={handleJumpToTarget}
           />
         )}
-      </Suspense>
 
-      {pluginMenuOpen && (
-        <PluginLauncherMenu
-          enabledPlugins={enabledPlugins}
-          activePluginId={activePluginId}
-          onSelectPlugin={(id) =>
-            setActivePluginId((cur) => (cur === id ? null : id))
-          }
-          onClose={() => setPluginMenuOpen(false)}
-        />
-      )}
+        {tagManagerOpen && (
+          <TagManagerModal
+            open={tagManagerOpen}
+            onClose={() => setTagManagerOpen(false)}
+            onTagsChanged={refreshActiveWorkspace}
+          />
+        )}
+
+        {customPluginModalOpen && (
+          <CustomPluginModal
+            open={customPluginModalOpen}
+            editingPlugin={editingCustomPlugin}
+            onClose={() => {
+              setCustomPluginModalOpen(false);
+              setEditingCustomPlugin(null);
+            }}
+            onSaved={(list) => setCustomPlugins(list)}
+          />
+        )}
+      </Suspense>
 
       <PluginHost
         activePluginId={activePluginId}
@@ -2809,6 +3019,10 @@ export default function App() {
         ctx={pluginContext}
         onClose={() => setActivePluginId(null)}
       />
+
+      <FocusRulerOverlay enabled={Boolean(enabledPlugins['focus-ruler'])} />
+
+      <OfflineIndicator />
     </div>
   );
 }

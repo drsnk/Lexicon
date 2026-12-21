@@ -12,11 +12,8 @@ import {
   GraduationCap,
   Search,
   ListX,
-  Blocks,
 } from 'lucide-react';
 import type { LexiconDocument, ReaderMode } from '../db/schema';
-import { PLUGIN_MANIFESTS } from '../plugins/registry';
-import type { PluginId } from '../plugins/types';
 
 interface TopUtilityBarProps {
   openDocs: LexiconDocument[];
@@ -24,6 +21,7 @@ interface TopUtilityBarProps {
   readerMode: ReaderMode;
   leftPaneOpen: boolean;
   rightPaneOpen: boolean;
+  libraryOpen?: boolean;
   aiEnabled: boolean;
   aiEngineLabel: string;
   aiIsCloud: boolean;
@@ -35,20 +33,13 @@ interface TopUtilityBarProps {
   onOpenStudyMode: () => void;
   searchOpen?: boolean;
   onToggleSearch: () => void;
-  pluginsMenuOpen?: boolean;
-  hasActivePlugin?: boolean;
-  activePluginId?: PluginId | null;
-  pinnedPluginIds?: PluginId[];
-  enabledPlugins?: Record<PluginId, boolean>;
-  timerBadge?: string | null;
-  onTogglePluginsMenu?: () => void;
-  onOpenPlugin?: (id: PluginId) => void;
   onSelectDocTab: (docId: string) => void;
   onCloseDocTab: (docId: string) => void;
   onCloseAllTabs?: () => void;
   onChangeReaderMode: (mode: ReaderMode) => void;
   onOpenAiConfig: () => void;
   onOpenSettings: () => void;
+  pinnedPluginsSlot?: React.ReactNode;
 }
 
 const iconBtnBase =
@@ -60,6 +51,7 @@ const TopUtilityBarInner: React.FC<TopUtilityBarProps> = ({
   readerMode,
   leftPaneOpen,
   rightPaneOpen,
+  libraryOpen = false,
   aiEnabled,
   aiEngineLabel,
   aiIsCloud,
@@ -71,20 +63,13 @@ const TopUtilityBarInner: React.FC<TopUtilityBarProps> = ({
   onOpenStudyMode,
   searchOpen = false,
   onToggleSearch,
-  pluginsMenuOpen = false,
-  hasActivePlugin = false,
-  activePluginId = null,
-  pinnedPluginIds = [],
-  enabledPlugins,
-  timerBadge = null,
-  onTogglePluginsMenu,
-  onOpenPlugin,
   onSelectDocTab,
   onCloseDocTab,
   onCloseAllTabs,
   onChangeReaderMode,
   onOpenAiConfig,
   onOpenSettings,
+  pinnedPluginsSlot,
 }) => {
   return (
     <header
@@ -97,9 +82,14 @@ const TopUtilityBarInner: React.FC<TopUtilityBarProps> = ({
           type="button"
           data-ui-id="btn-library-drawer"
           onClick={onOpenLibrary}
-          title="Library"
-          aria-label="Open PDF Library"
-          className={`${iconBtnBase} text-metro-ink hover:bg-metro-surface-alt`}
+          title={libraryOpen ? 'Library (Active)' : 'Library'}
+          aria-label="Toggle PDF Library"
+          aria-pressed={libraryOpen}
+          className={`${iconBtnBase} ${
+            libraryOpen
+              ? 'bg-metro-accent text-metro-accent-ink'
+              : 'text-metro-ink hover:bg-metro-surface-alt'
+          }`}
         >
           <Library className="w-4 h-4" />
         </button>
@@ -146,7 +136,7 @@ const TopUtilityBarInner: React.FC<TopUtilityBarProps> = ({
         className="flex-1 min-w-0 h-full flex items-center gap-1 overflow-x-auto no-scrollbar"
       >
         {openDocs.map((doc) => {
-          const isActive = doc.id === activeDocId;
+          const isActive = !libraryOpen && doc.id === activeDocId;
           return (
             <div
               key={doc.id}
@@ -155,6 +145,12 @@ const TopUtilityBarInner: React.FC<TopUtilityBarProps> = ({
               aria-selected={isActive}
               tabIndex={0}
               title={doc.title}
+              onAuxClick={(e) => {
+                if (e.button === 1) {
+                  e.preventDefault();
+                  onCloseDocTab(doc.id);
+                }
+              }}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' || e.key === ' ') {
                   e.preventDefault();
@@ -199,6 +195,7 @@ const TopUtilityBarInner: React.FC<TopUtilityBarProps> = ({
 
       {/* Right icon instruments */}
       <div className="flex items-center gap-1 shrink-0">
+        {pinnedPluginsSlot}
         <span className="h-4 w-px bg-metro-border mx-1 shrink-0" aria-hidden="true" />
 
         <button
@@ -216,78 +213,6 @@ const TopUtilityBarInner: React.FC<TopUtilityBarProps> = ({
         >
           <Search className="w-4 h-4" />
         </button>
-
-        {onOpenPlugin &&
-          pinnedPluginIds.map((pid) => {
-            if (enabledPlugins && !enabledPlugins[pid]) return null;
-            const manifest = PLUGIN_MANIFESTS.find(
-              (m) => m.id === pid && m.showInLauncher !== false
-            );
-            if (!manifest) return null;
-            const Icon = manifest.icon;
-            const isActive = activePluginId === pid;
-            const showTimerHere = pid === 'study-timer' && Boolean(timerBadge);
-            return (
-              <button
-                key={pid}
-                type="button"
-                data-ui-id={`toolbar-plugin-${pid}`}
-                onClick={() => onOpenPlugin(pid)}
-                title={manifest.shortcut ? `${manifest.label} (${manifest.shortcut})` : manifest.label}
-                aria-label={manifest.label}
-                aria-pressed={isActive}
-                className={`h-7 ${
-                  showTimerHere ? 'px-1.5 gap-1' : 'w-7'
-                } flex items-center justify-center rounded-[2px] shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-metro-accent ${
-                  isActive
-                    ? 'bg-metro-accent text-metro-accent-ink'
-                    : showTimerHere
-                    ? 'bg-metro-accent-soft text-metro-accent border border-metro-accent/40'
-                    : 'text-metro-muted hover:text-metro-ink hover:bg-metro-surface-alt'
-                }`}
-              >
-                <Icon className="w-4 h-4 shrink-0" />
-                {showTimerHere && (
-                  <span className="text-[10px] font-mono font-semibold tabular-nums leading-none">
-                    {timerBadge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-
-        {onTogglePluginsMenu && (() => {
-          const timerIsPinned =
-            pinnedPluginIds.includes('study-timer') &&
-            (!enabledPlugins || enabledPlugins['study-timer']);
-          const showBadgeOnLauncher = Boolean(timerBadge) && !timerIsPinned;
-          return (
-            <button
-              type="button"
-              data-ui-id="plugin-launcher-trigger"
-              onClick={onTogglePluginsMenu}
-              title="Tools & Plugins (Ctrl/Cmd+K)"
-              aria-label="Tools and Plugins"
-              aria-pressed={pluginsMenuOpen || (hasActivePlugin && !pinnedPluginIds.includes(activePluginId as PluginId))}
-              className={`h-7 ${
-                showBadgeOnLauncher ? 'px-1.5 gap-1' : 'w-7'
-              } flex items-center justify-center rounded-[2px] shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-metro-accent ${
-                pluginsMenuOpen || (hasActivePlugin && !pinnedPluginIds.includes(activePluginId as PluginId))
-                  ? 'bg-metro-accent text-metro-accent-ink'
-                  : showBadgeOnLauncher
-                  ? 'bg-metro-accent-soft text-metro-accent border border-metro-accent/40'
-                  : 'text-metro-muted hover:text-metro-ink hover:bg-metro-surface-alt'
-              }`}
-            >
-              <Blocks className="w-4 h-4 shrink-0" />
-              {showBadgeOnLauncher && (
-                <span className="text-[10px] font-mono font-semibold tabular-nums leading-none">
-                  {timerBadge}
-                </span>
-              )}
-            </button>
-          );
-        })()}
 
         <button
           type="button"

@@ -1,10 +1,12 @@
 import React, { Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { getPluginManifest, PLUGIN_MANIFESTS } from './registry';
-import type { PluginComponentProps, PluginHostContext, PluginId } from './types';
+import { loadCustomPlugins } from './custom/storage';
+import { CustomPluginRunner } from './custom/CustomPluginRunner';
+import type { AnyPluginId, PluginComponentProps, PluginHostContext, PluginId } from './types';
 
 interface PluginHostProps {
-  activePluginId: PluginId | null;
+  activePluginId: AnyPluginId | null;
   enabledPlugins: Record<PluginId, boolean>;
   ctx: PluginHostContext;
   onClose: () => void;
@@ -35,8 +37,15 @@ export const PluginHost: React.FC<PluginHostProps> = ({
 }) => {
   const panelRef = useRef<HTMLDivElement>(null);
 
+  const customPlugin = useMemo(() => {
+    if (!activePluginId || !activePluginId.startsWith('custom:')) return null;
+    const rawId = activePluginId.slice('custom:'.length);
+    return loadCustomPlugins().find((p) => p.id === rawId && p.enabled) ?? null;
+  }, [activePluginId]);
+
   const manifest = useMemo(() => {
-    if (!activePluginId || !enabledPlugins[activePluginId]) return null;
+    if (!activePluginId || activePluginId.startsWith('custom:')) return null;
+    if (!enabledPlugins[activePluginId as PluginId]) return null;
     return PLUGIN_MANIFESTS.find((m) => m.id === activePluginId) ?? null;
   }, [activePluginId, enabledPlugins]);
 
@@ -47,7 +56,7 @@ export const PluginHost: React.FC<PluginHostProps> = ({
 
   // Escape closes popovers/modals cleanly (plugins can stopPropagation if needed)
   useEffect(() => {
-    if (!manifest) return;
+    if (!manifest && !customPlugin) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
@@ -55,21 +64,50 @@ export const PluginHost: React.FC<PluginHostProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [manifest, onClose]);
+  }, [manifest, customPlugin, onClose]);
 
   // Outside click closes popover presentation only (split-view & modals handle their own chrome)
   useEffect(() => {
-    if (!manifest || manifest.presentation !== 'popover') return;
+    const pres = customPlugin?.presentation ?? manifest?.presentation;
+    if (pres !== 'popover') return;
     const onDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
-      if (target?.closest('[data-ui-id="plugin-launcher-trigger"]')) return;
+      if (target?.closest('[data-ui-id^="pinned-plugin-"]')) return;
       if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
         onClose();
       }
     };
     document.addEventListener('pointerdown', onDown);
     return () => document.removeEventListener('pointerdown', onDown);
-  }, [manifest, onClose]);
+  }, [manifest, customPlugin, onClose]);
+
+  if (customPlugin) {
+    if (customPlugin.presentation === 'popover') {
+      return (
+        <div
+          ref={panelRef}
+          data-ui-id={`plugin-host-custom-${customPlugin.id}`}
+          className="fixed top-12 right-3 z-50 w-[min(360px,calc(100vw-1.5rem))] border border-metro-border bg-metro-surface rounded-[2px] shadow-xl overflow-hidden"
+        >
+          <CustomPluginRunner plugin={customPlugin} ctx={ctx} onClose={onClose} />
+        </div>
+      );
+    }
+    return (
+      <div
+        data-ui-id={`plugin-host-custom-${customPlugin.id}`}
+        className="fixed inset-0 z-50 bg-black/35 flex items-start justify-center pt-14 px-3 pb-6"
+        onClick={onClose}
+      >
+        <div
+          className="w-full max-w-xl border border-metro-border bg-metro-surface rounded-[2px] shadow-2xl overflow-hidden max-h-[calc(100dvh-5rem)] flex flex-col"
+          onClick={(e) => e.stopPropagation()}
+        >
+          <CustomPluginRunner plugin={customPlugin} ctx={ctx} onClose={onClose} />
+        </div>
+      </div>
+    );
+  }
 
   if (!manifest || !ActiveComponent) return null;
 
@@ -171,7 +209,7 @@ export const PluginLauncherMenu: React.FC<PluginLauncherProps> = ({
       ref={ref}
       role="menu"
       data-ui-id="plugin-launcher-menu"
-      className="fixed top-11 right-2 z-50 w-56 border border-metro-border bg-metro-surface rounded-[2px] shadow-xl py-1 overflow-hidden"
+      className="fixed top-11 right-2 z-50 w-56 max-h-[calc(100dvh-3.5rem)] overflow-y-auto border border-metro-border bg-metro-surface rounded-[2px] shadow-xl py-1"
     >
       {items.length === 0 ? (
         <div className="px-3 py-3 text-[11px] text-metro-muted text-center">

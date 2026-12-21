@@ -73,6 +73,7 @@ import {
   type PageCropConfig,
   type ReaderMode,
   type StudyTag,
+  type ToolbarPosition,
   type WritingConfig,
 } from '../db/schema';
 import { TagEditor } from './TagEditor';
@@ -95,6 +96,7 @@ interface CenterCanvasProps {
   currentPage: number;
   pageCount: number;
   readerMode: ReaderMode;
+  toolbarPosition?: ToolbarPosition;
   zoom: number;
   fitToWidth: boolean;
   pageCrop: PageCropConfig;
@@ -223,6 +225,7 @@ interface CenterCanvasProps {
   }) => Promise<number>;
   onSwipeEdgeLeft?: () => void;
   onSwipeEdgeRight?: () => void;
+  toolbarPluginsSlot?: React.ReactNode;
 }
 
 const HIGHLIGHT_FILLS: Record<HighlightColor, string> = {
@@ -2159,6 +2162,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   currentPage,
   pageCount,
   readerMode,
+  toolbarPosition = 'fixed',
   zoom,
   fitToWidth,
   pageCrop,
@@ -2190,6 +2194,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   onOpenToolsInfo,
   onOpenLibrary,
   onOpenSearch,
+  toolbarPluginsSlot,
   onCreateHighlight,
   onUpdateHighlightNote,
   onToggleHighlightTag,
@@ -3600,8 +3605,17 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       data-ui-id="pane-center-reader"
       className="flex-1 min-w-[260px] h-full flex flex-col bg-metro-bg relative overflow-hidden overscroll-none"
     >
-      {/* Streamlined Icon-Only Reader Toolbar */}
-      <div className="h-10 px-2 bg-metro-surface border-b border-metro-border flex items-center justify-between gap-1.5 shrink-0 overflow-x-auto no-scrollbar">
+      {/* Streamlined Icon-Only Reader Toolbar (hidden when all tabs are closed) */}
+      {doc && (
+      <div
+        data-ui-id="reader-toolbar"
+        data-toolbar-position={toolbarPosition}
+        className={
+          toolbarPosition === 'floating'
+            ? 'absolute bottom-3 left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-1.5rem)] h-10 px-2 bg-metro-surface/95 backdrop-blur-sm border border-metro-border shadow-md rounded-[2px] flex items-center justify-between gap-1.5 overflow-x-auto no-scrollbar'
+            : 'h-10 px-2 bg-metro-surface border-b border-metro-border flex items-center justify-between gap-1.5 shrink-0 overflow-x-auto no-scrollbar'
+        }
+      >
         <div className="flex items-center gap-1.5 shrink-0">
           {/* Single Unbroken Study Page Indicator Box (no nav buttons or internal breaks) */}
           <form
@@ -3969,6 +3983,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
             </span>
           )}
 
+          {toolbarPluginsSlot}
+
           <button
             type="button"
             data-ui-id="btn-tools-info"
@@ -3981,12 +3997,15 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
           </button>
         </div>
       </div>
+      )}
 
       {/* Realtime True-to-Scale Pen Stroke Preview while sliding */}
-      {writingMode && inkTool === 'pen' && isAdjustingPenSize && (
+      {doc && writingMode && inkTool === 'pen' && isAdjustingPenSize && (
         <div
           data-ui-id="pen-size-live-preview"
-          className="absolute top-[48px] left-1/2 -translate-x-1/2 z-40 pointer-events-none flex items-center gap-3 px-3.5 py-2 bg-metro-bg/95 border border-metro-border shadow-md rounded-[2px]"
+          className={`absolute ${
+            toolbarPosition === 'floating' ? 'bottom-[56px]' : 'top-[48px]'
+          } left-1/2 -translate-x-1/2 z-40 pointer-events-none flex items-center gap-3 px-3.5 py-2 bg-metro-bg/95 border border-metro-border shadow-md rounded-[2px]`}
         >
           <span className="w-6 h-6 flex items-center justify-center shrink-0">
             <span
@@ -4022,10 +4041,14 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       )}
 
       {/* 4-Edge Page Crop Adjuster Bar */}
-      {cropPanelOpen && (
+      {doc && cropPanelOpen && (
         <div
           data-ui-id="crop-adjuster-bar"
-          className="px-2.5 py-1.5 bg-metro-surface-alt border-b border-metro-border flex items-center justify-between gap-2 flex-wrap shrink-0 text-[11px]"
+          className={
+            toolbarPosition === 'floating'
+              ? 'absolute bottom-[56px] left-1/2 -translate-x-1/2 z-30 max-w-[calc(100%-1.5rem)] px-2.5 py-1.5 bg-metro-surface-alt/95 backdrop-blur-sm border border-metro-border shadow-md rounded-[2px] flex items-center justify-between gap-2 flex-wrap text-[11px]'
+              : 'px-2.5 py-1.5 bg-metro-surface-alt border-b border-metro-border flex items-center justify-between gap-2 flex-wrap shrink-0 text-[11px]'
+          }
         >
           <div className="flex items-center gap-3 flex-wrap">
             <button

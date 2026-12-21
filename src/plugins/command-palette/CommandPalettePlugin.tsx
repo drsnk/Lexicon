@@ -14,10 +14,13 @@ import {
   BookOpenText,
   ScrollText,
   ArrowRight,
+  Code2,
+  Tag,
   X,
 } from 'lucide-react';
 import { getStudyPageInfo } from '../../db/schema';
 import { loadEnabledPlugins, PLUGIN_MANIFESTS } from '../registry';
+import { loadCustomPlugins } from '../custom/storage';
 import type { PluginComponentProps } from '../types';
 
 interface PaletteItem {
@@ -111,6 +114,16 @@ const CommandPalettePlugin: React.FC<PluginComponentProps> = ({ ctx, onClose }) 
         },
       },
       {
+        id: 'act-tags',
+        label: 'Manage Tags',
+        group: 'Actions',
+        icon: Tag,
+        run: () => {
+          onClose();
+          ctx.openTagManager?.();
+        },
+      },
+      {
         id: 'act-settings',
         label: 'Open Workspace Settings',
         group: 'Actions',
@@ -166,6 +179,19 @@ const CommandPalettePlugin: React.FC<PluginComponentProps> = ({ ctx, onClose }) 
         group: 'Tools',
         icon: p.icon,
         run: () => ctx.openPlugin(p.id),
+      });
+    }
+
+    // Enabled custom plugins
+    for (const cp of loadCustomPlugins()) {
+      if (!cp.enabled) continue;
+      out.push({
+        id: `custom-${cp.id}`,
+        label: cp.name,
+        meta: 'Custom',
+        group: 'Tools',
+        icon: Code2,
+        run: () => ctx.openPlugin(`custom:${cp.id}`),
       });
     }
 

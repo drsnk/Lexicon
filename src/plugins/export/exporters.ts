@@ -16,6 +16,7 @@ import {
   importBookmarksStore,
   type DocBookmarkStore,
 } from '../bookmarks/storage';
+import { addSavedDeck, loadSavedDecks, normalizeDeckPath } from '../../utils/deckUtils';
 
 function triggerDownload(filename: string, content: string, mime: string): void {
   const blob = new Blob([content], { type: mime });
@@ -26,7 +27,7 @@ function triggerDownload(filename: string, content: string, mime: string): void 
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 function safeFileName(raw: string): string {
@@ -95,7 +96,12 @@ export function exportFlashcardsToAnkiTsv(
     const back = escapeTsv(
       c.back ? `${c.back}\n${backMeta}` : backMeta
     );
-    const tags = (c.tags ?? []).map((t) => t.replace(/\s+/g, '_')).join(' ');
+    const tagList = (c.tags ?? []).map((t) => t.replace(/\s+/g, '_'));
+    const cleanDeck = normalizeDeckPath(c.deck);
+    if (cleanDeck) {
+      tagList.push(`deck::${cleanDeck.replace(/\s+/g, '_')}`);
+    }
+    const tags = tagList.join(' ');
     rows.push(`${front}\t${back}\t${tags}`);
   }
   triggerDownload(
@@ -112,6 +118,7 @@ interface WorkspaceBackup {
   focusPins: FocusPinRecord[];
   flashcards: FlashcardRecord[];
   bookmarks: Record<string, DocBookmarkStore>;
+  decks?: string[];
 }
 
 export async function exportWorkspaceBackupJson(): Promise<void> {
@@ -127,6 +134,7 @@ export async function exportWorkspaceBackupJson(): Promise<void> {
     focusPins,
     flashcards,
     bookmarks: exportBookmarksStore(),
+    decks: loadSavedDecks(),
   };
   triggerDownload(
     `lexicon_backup_${new Date().toISOString().slice(0, 10)}.json`,
@@ -176,6 +184,12 @@ export async function restoreWorkspaceBackupJson(
 
   if (parsed.bookmarks && typeof parsed.bookmarks === 'object') {
     importBookmarksStore(parsed.bookmarks);
+  }
+
+  if (Array.isArray(parsed.decks)) {
+    for (const d of parsed.decks) {
+      if (typeof d === 'string') addSavedDeck(d);
+    }
   }
 
   return { highlights: hlCount, pins: pinCount, cards: cardCount };

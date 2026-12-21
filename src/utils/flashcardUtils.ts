@@ -46,6 +46,7 @@ export interface FlashcardDraft {
   occlusionMode: OcclusionMode;
   occlusionTargetIndex?: number;
   occlusionTargetIndices?: number[];
+  deck?: string;
   tags: string[];
 }
 
@@ -64,6 +65,7 @@ export function createEmptyDraft(
     occlusionLabels: [],
     occlusionGroups: [],
     occlusionMode: 'hide-one-guess-one',
+    deck: '',
     tags: [],
   };
 }
@@ -143,6 +145,7 @@ export function buildOcclusionCards(params: {
   groups?: number[];
   mode: OcclusionMode;
   sourcePinId?: string;
+  deck?: string;
   tags?: string[];
   now?: number;
 }): FlashcardRecord[] {
@@ -174,6 +177,7 @@ export function buildOcclusionCards(params: {
         occlusionGroups: normalizeOcclusionGroups(params.rects.length, params.groups),
         occlusionGroupId: groupId,
         sourcePinId: params.sourcePinId,
+        deck: params.deck || undefined,
         tags: params.tags ? [...params.tags] : [],
         interval: 1,
         repetitions: 0,
@@ -224,6 +228,7 @@ export function buildOcclusionCards(params: {
         occlusionGroups: ownRects.map(() => 1),
         occlusionGroupId: groupId,
         sourcePinId: params.sourcePinId,
+        deck: params.deck || undefined,
         tags: params.tags ? [...params.tags] : [],
         interval: 1,
         repetitions: 0,
@@ -252,6 +257,7 @@ export function buildOcclusionCards(params: {
         occlusionGroups: normalizeOcclusionGroups(params.rects.length, params.groups),
         occlusionGroupId: groupId,
         sourcePinId: params.sourcePinId,
+        deck: params.deck || undefined,
         tags: params.tags ? [...params.tags] : [],
         interval: 1,
         repetitions: 0,

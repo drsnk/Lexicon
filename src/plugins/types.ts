@@ -16,7 +16,24 @@ export type PluginId =
   | 'split-view'
   | 'study-timer'
   | 'read-aloud'
+  | 'focus-ruler'
+  | 'citations'
+  | 'formula-scratchpad'
+  | 'glossary'
+  | 'review-analytics'
+  | 'highlight-aggregator'
+  | 'card-scratchpad'
+  | 'leech-manager'
+  | 'reading-eta'
+  | 'unit-converter'
+  | 'exam-planner'
+  | 'compare-notes'
+  | 'custom-theme'
   | 'export';
+
+export type PluginPlacement = 'tabbar' | 'toolbar';
+export type PluginPlacementMap = Record<string, PluginPlacement[]>;
+export type AnyPluginId = PluginId | `custom:${string}`;
 
 export type PluginPresentation = 'popover' | 'modal' | 'drawer-right';
 
@@ -56,7 +73,8 @@ export interface PluginHostContext {
   openSearch: () => void;
   openStudyMode: () => void;
   openSettings: () => void;
-  openPlugin: (pluginId: PluginId) => void;
+  openTagManager?: () => void;
+  openPlugin: (pluginId: AnyPluginId) => void;
   closePlugin: () => void;
   /** Called after backup restore or plugin data imports so host reloads active doc state */
   refreshWorkspace: () => Promise<void>;
@@ -86,4 +104,7 @@ export type PluginEventMap = {
   'card-reviewed': { cardId: string; rating: number; ts: number };
   'timer-tick': { running: boolean; label: string; remainingSec: number } | null;
   'plugins-changed': { enabledMap: Record<PluginId, boolean> };
+  'focus-ruler-changed': { enabled: boolean; yPct: number; heightPx: number; opacity: number; tint: 'neutral' | 'amber' | 'cobalt' };
+  'custom-plugins-changed': { count: number };
+  'placements-changed': { placements: PluginPlacementMap };
 };

@@ -1,8 +1,21 @@
 import {
+  AlertTriangle,
+  BarChart3,
+  BookA,
   Bookmark,
+  Calculator,
+  CalendarClock,
+  Clock,
   Columns2,
+  Columns3,
   Command,
   Download,
+  Highlighter,
+  Palette,
+  Quote,
+  Ruler,
+  Sigma,
+  StickyNote,
   Timer,
   Volume2,
 } from 'lucide-react';
@@ -10,10 +23,13 @@ import type {
   LexiconPluginManifest,
   PluginEventMap,
   PluginId,
+  PluginPlacement,
+  PluginPlacementMap,
 } from './types';
 
 const STORAGE_KEY = 'lexicon-plugins-v1';
 const PINNED_STORAGE_KEY = 'lexicon-plugins-pinned-v1';
+const PLACEMENT_STORAGE_KEY = 'lexicon-plugins-placement-v1';
 
 /**
  * Single registry for all optional Lexicon tools.
@@ -66,6 +82,123 @@ export const PLUGIN_MANIFESTS: LexiconPluginManifest[] = [
     presentation: 'popover',
     defaultEnabled: true,
     load: () => import('./read-aloud/ReadAloudPlugin'),
+  },
+  {
+    id: 'focus-ruler',
+    label: 'Focus Ruler',
+    description: 'Movable translucent line-guide mask for dense PDFs',
+    icon: Ruler,
+    presentation: 'popover',
+    defaultEnabled: true,
+    load: () => import('./focus-ruler/FocusRulerPlugin'),
+  },
+  {
+    id: 'citations',
+    label: 'Citations & BibTeX',
+    description: 'Format APA, MLA, BibTeX, and cited highlights',
+    icon: Quote,
+    presentation: 'modal',
+    defaultEnabled: true,
+    load: () => import('./citations/CitationsPlugin'),
+  },
+  {
+    id: 'formula-scratchpad',
+    label: 'Formula Scratchpad',
+    description: 'LaTeX equation drawer with live preview and snippets',
+    icon: Sigma,
+    presentation: 'popover',
+    defaultEnabled: true,
+    load: () => import('./formula-scratchpad/FormulaScratchpadPlugin'),
+  },
+  {
+    id: 'glossary',
+    label: 'Glossary',
+    description: 'Auto-detected acronyms and definitions across PDF',
+    icon: BookA,
+    presentation: 'modal',
+    defaultEnabled: true,
+    load: () => import('./glossary/GlossaryPlugin'),
+  },
+  {
+    id: 'review-analytics',
+    label: 'Review Analytics',
+    description: 'Streak, retention, 14-day activity, and due forecast',
+    icon: BarChart3,
+    presentation: 'modal',
+    defaultEnabled: true,
+    load: () => import('./review-analytics/ReviewAnalyticsPlugin'),
+  },
+  {
+    id: 'highlight-aggregator',
+    label: 'Highlights & Notes',
+    description: 'Filter highlights across every PDF and export Markdown',
+    icon: Highlighter,
+    presentation: 'modal',
+    defaultEnabled: true,
+    load: () => import('./highlight-aggregator/HighlightAggregatorPlugin'),
+  },
+  {
+    id: 'card-scratchpad',
+    label: 'Card Scratchpad',
+    description: 'Quick Q&A and Cloze capture while reading',
+    icon: StickyNote,
+    presentation: 'popover',
+    defaultEnabled: true,
+    load: () => import('./card-scratchpad/CardScratchpadPlugin'),
+  },
+  {
+    id: 'leech-manager',
+    label: 'Leeches & Suspended',
+    description: 'Spot repeatedly missed cards, pause, or reset ease',
+    icon: AlertTriangle,
+    presentation: 'modal',
+    defaultEnabled: true,
+    load: () => import('./leech-manager/LeechManagerPlugin'),
+  },
+  {
+    id: 'reading-eta',
+    label: 'Reading ETA',
+    description: 'Words remaining and reading finish-time estimate',
+    icon: Clock,
+    presentation: 'popover',
+    defaultEnabled: true,
+    load: () => import('./reading-eta/ReadingEtaPlugin'),
+  },
+  {
+    id: 'unit-converter',
+    label: 'Units & Constants',
+    description: 'Offline STEM unit converter and physical constants',
+    icon: Calculator,
+    presentation: 'popover',
+    defaultEnabled: true,
+    load: () => import('./unit-converter/UnitConverterPlugin'),
+  },
+  {
+    id: 'exam-planner',
+    label: 'Exam Planner',
+    description: 'Countdown dates and daily review quotas',
+    icon: CalendarClock,
+    presentation: 'modal',
+    defaultEnabled: true,
+    load: () => import('./exam-planner/ExamPlannerPlugin'),
+  },
+  {
+    id: 'compare-notes',
+    label: 'Compare Notes',
+    description: 'Side-by-side highlights, cards, and shared tags',
+    icon: Columns3,
+    presentation: 'modal',
+    defaultEnabled: true,
+    load: () => import('./compare-notes/CompareNotesPlugin'),
+  },
+  {
+    id: 'custom-theme',
+    label: 'Typography & Accent',
+    description: 'Custom accent hex, font scale, and spacing',
+    icon: Palette,
+    presentation: 'popover',
+    defaultEnabled: true,
+    load: () => import('./custom-theme/CustomThemePlugin'),
   },
   {
     id: 'export',
@@ -147,6 +280,46 @@ export function togglePluginPinned(id: PluginId): PluginId[] {
     ? current.filter((item) => item !== id)
     : [...current, id];
   savePinnedPlugins(next);
+  return next;
+}
+
+export function loadPluginPlacements(): PluginPlacementMap {
+  try {
+    const raw = window.localStorage.getItem(PLACEMENT_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const out: PluginPlacementMap = {};
+    for (const [id, val] of Object.entries(parsed)) {
+      if (Array.isArray(val)) {
+        const cleaned = val.filter((v): v is PluginPlacement => v === 'tabbar' || v === 'toolbar');
+        if (cleaned.length > 0) out[id] = cleaned;
+      }
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+export function savePluginPlacements(map: PluginPlacementMap): void {
+  try {
+    window.localStorage.setItem(PLACEMENT_STORAGE_KEY, JSON.stringify(map));
+  } catch {
+    // ignore storage errors
+  }
+  emitPluginEvent('placements-changed', { placements: map });
+}
+
+export function togglePluginPlacement(id: string, target: PluginPlacement): PluginPlacementMap {
+  const map = loadPluginPlacements();
+  const cur = map[id] ?? [];
+  const nextArr = cur.includes(target)
+    ? cur.filter((p) => p !== target)
+    : [...cur, target];
+  const next: PluginPlacementMap = { ...map };
+  if (nextArr.length === 0) delete next[id];
+  else next[id] = nextArr;
+  savePluginPlacements(next);
   return next;
 }
 

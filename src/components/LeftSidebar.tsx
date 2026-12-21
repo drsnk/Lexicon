@@ -28,6 +28,7 @@ import {
   Focus,
 } from 'lucide-react';
 import {
+  DEFAULT_SHORTCUTS,
   formatIntervalLabel,
   getStudyPageInfo,
   toggleCustomTag,
@@ -36,6 +37,7 @@ import {
   type FlashcardType,
   type FocusPinRecord,
   type HighlightRecord,
+  type KeyboardShortcutsConfig,
   type LexiconDocument,
   type NormalizedRect,
   type SrsRating,
@@ -54,9 +56,17 @@ import {
 } from '../utils/flashcardUtils';
 import { ClozeText, OcclusionImage } from './OcclusionImage';
 import { TagEditor } from './TagEditor';
+import { CardImageSlot } from './CardImageSlot';
+import { DeckInput, DeckTreePicker } from './DeckPicker';
+import { cardMatchesDeckFilter, getDeckLeafName } from '../utils/deckUtils';
+import { formatShortcutBinding, matchesShortcut } from '../utils/shortcuts';
+import {
+  extractImageFileFromDataTransfer,
+  readImageFileAsDataUrl,
+} from '../utils/imageInput';
 
 export type FlashcardPanelTab = 'review' | 'create';
-type CardFilterType = 'all' | 'qa' | 'cloze' | 'image' | 'image-occlusion';
+type CardFilterType = 'all' | 'qa' | 'cloze' | 'image-occlusion';
 
 interface LeftSidebarProps {
   width: number;
@@ -86,12 +96,19 @@ interface LeftSidebarProps {
   onToggleCardTag?: (cardId: string, tag: string) => void;
   workspaceTags?: string[];
   shortcutsPaused?: boolean;
+  shortcuts?: KeyboardShortcutsConfig;
+  savedDecks?: string[];
+  selectedDeck?: string;
+  onSelectDeck?: (path: string) => void;
+  onCreateDeck?: (path: string) => void;
+  onRenameDeck?: (oldPath: string, newPath: string) => void;
+  onDeleteDeck?: (path: string) => void;
 }
 
 const CARD_TYPE_LABELS: Record<FlashcardType, string> = {
-  qa: 'Front/Back',
+  qa: 'Card',
   cloze: 'Cloze',
-  image: 'Image',
+  image: 'Card',
   'image-occlusion': 'Occlusion',
   table: 'Table',
 };
@@ -134,6 +151,13 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
   onToggleCardTag,
   workspaceTags = [],
   shortcutsPaused = false,
+  shortcuts,
+  savedDecks = [],
+  selectedDeck = 'all',
+  onSelectDeck,
+  onCreateDeck,
+  onRenameDeck,
+  onDeleteDeck,
 }) => {
   // Review state
   const [typeFilter, setTypeFilter] = useState<CardFilterType>('all');
@@ -147,6 +171,7 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
 
   // Create state
   const clozeTextareaRef = useRef<HTMLTextAreaElement>(null);
+  const backTextareaRef = useRef<HTMLTextAreaElement>(null);
   const imageUploadRef = useRef<HTMLInputElement>(null);
   const inlineOccRef = useRef<HTMLDivElement>(null);
   const inlineOccStartRef = useRef<{ x: number; y: number } | null>(null);
@@ -155,8 +180,9 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
   const [selectedInlineMaskIdx, setSelectedInlineMaskIdx] = useState<number | null>(null);
   const [peekOtherMasks, setPeekOtherMasks] = useState(false);
   const [clozeHint, setClozeHint] = useState<string | null>(null);
+  const [pasteNotice, setPasteNotice] = useState<string | null>(null);
 
-  const now = Date.now();
+  const now = useMemo(() => Date.now(), [flashcards]);
 
   const availableTags = useMemo(() => {
     const map = new Map<string, string>();
@@ -198,9 +224,10 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
   const filteredCards = useMemo(() => {
     const q = deckSearch.trim().toLowerCase();
     return flashcards.filter((c) => {
+      if (!cardMatchesDeckFilter(c, selectedDeck)) return false;
       if (typeFilter !== 'all') {
         if (typeFilter === 'qa') {
-          if (c.type !== 'qa' && c.type !== 'table') return false;
+          if (c.type !== 'qa' && c.type !== 'image' && c.type !== 'table') return false;
         } else if (c.type !== typeFilter) {
           return false;
         }
@@ -213,12 +240,12 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
       }
       if (q) {
         const tagsStr = (c.tags ?? []).join(' ');
-        const hay = `${c.front} ${c.back} ${c.sourceQuote} ${tagsStr}`.toLowerCase();
+        const hay = `${c.front} ${c.back} ${c.sourceQuote} ${tagsStr} ${c.deck ?? ''}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
     });
-  }, [flashcards, typeFilter, cardTagFilter, deckSearch]);
+  }, [flashcards, selectedDeck, typeFilter, cardTagFilter, deckSearch]);
 
   const dueCards = useMemo(
     () => filteredCards.filter((c) => c.dueDate <= now),
@@ -251,7 +278,9 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
     resetRevealState();
   }, [activeCard?.id]);
 
-  // Keyboard shortcuts during Review (Space to reveal, 1-4 to rate)
+  const sc = shortcuts ?? DEFAULT_SHORTCUTS;
+
+  // Keyboard shortcuts during Review (configurable reveal + 4 rating keys)
   useEffect(() => {
     if (shortcutsPaused || activeTab !== 'review' || !activeCard) return;
     const handleKey = (e: KeyboardEvent) => {
@@ -260,24 +289,31 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
         target &&
         (target.tagName === 'INPUT' ||
           target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
           target.isContentEditable)
       ) {
         return;
       }
-      if (e.code === 'Space' && !cardRevealed) {
+      if (!cardRevealed && matchesShortcut(e, sc.revealCard)) {
         e.preventDefault();
         setCardRevealed(true);
-      } else if (cardRevealed && ['Digit1', 'Digit2', 'Digit3', 'Digit4'].includes(e.code)) {
-        e.preventDefault();
-        const rating = (parseInt(e.code.replace('Digit', ''), 10) - 1) as SrsRating;
-        onRateFlashcard(activeCard.id, rating);
-        setSelectedReviewId(null);
-        resetRevealState();
+      } else if (cardRevealed) {
+        let rating: SrsRating | null = null;
+        if (matchesShortcut(e, sc.rateAgain)) rating = 0;
+        else if (matchesShortcut(e, sc.rateHard)) rating = 1;
+        else if (matchesShortcut(e, sc.rateGood)) rating = 2;
+        else if (matchesShortcut(e, sc.rateEasy)) rating = 3;
+        if (rating !== null) {
+          e.preventDefault();
+          onRateFlashcard(activeCard.id, rating);
+          setSelectedReviewId(null);
+          resetRevealState();
+        }
       }
     };
     window.addEventListener('keydown', handleKey);
     return () => window.removeEventListener('keydown', handleKey);
-  }, [shortcutsPaused, activeTab, activeCard, cardRevealed, onRateFlashcard]);
+  }, [shortcutsPaused, activeTab, activeCard, cardRevealed, onRateFlashcard, sc]);
 
   const totalSelections = highlights.length + focusPins.length;
 
@@ -345,21 +381,59 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
     }
   };
 
-  const handleUploadImageFile = (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleUploadImageFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      if (typeof reader.result === 'string') {
+    try {
+      const url = await readImageFileAsDataUrl(file);
+      onChangeDraft({
+        ...draft,
+        imageDataUrl: url,
+        page: draft.page || currentPage,
+      });
+    } catch {
+      // ignore invalid image
+    }
+  };
+
+  const handleComposerPaste = async (e: React.ClipboardEvent<HTMLDivElement>) => {
+    const imgFile = extractImageFileFromDataTransfer(e.clipboardData);
+    if (!imgFile) return;
+    e.preventDefault();
+    try {
+      const url = await readImageFileAsDataUrl(imgFile);
+      const pastingIntoBack =
+        (draft.type === 'qa' || draft.type === 'image') &&
+        backTextareaRef.current !== null &&
+        document.activeElement === backTextareaRef.current;
+
+      if (pastingIntoBack) {
         onChangeDraft({
           ...draft,
-          imageDataUrl: reader.result,
+          type: 'qa',
+          backImageDataUrl: url,
           page: draft.page || currentPage,
         });
+        setPasteNotice('Image pasted to Back');
+      } else {
+        onChangeDraft({
+          ...draft,
+          type: draft.type === 'image' ? 'qa' : draft.type,
+          imageDataUrl: url,
+          imageSide: draft.type === 'qa' || draft.type === 'image' ? 'front' : draft.imageSide,
+          page: draft.page || currentPage,
+        });
+        setPasteNotice(
+          draft.type === 'qa' || draft.type === 'image'
+            ? 'Image pasted to Front'
+            : 'Image pasted'
+        );
       }
-    };
-    reader.readAsDataURL(file);
-    e.target.value = '';
+      window.setTimeout(() => setPasteNotice(null), 1800);
+    } catch {
+      // ignore invalid clipboard image
+    }
   };
 
   const handleWrapClozeSelection = () => {
@@ -387,14 +461,14 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
 
   const canSaveDraft = useMemo(() => {
     if (!doc) return false;
-    if (draft.type === 'qa') {
-      return Boolean((draft.front.trim() || draft.imageDataUrl) && (draft.back.trim() || draft.backImageDataUrl));
+    if (draft.type === 'qa' || draft.type === 'image') {
+      return Boolean(
+        (draft.front.trim() || draft.imageDataUrl) &&
+          (draft.back.trim() || draft.backImageDataUrl)
+      );
     }
     if (draft.type === 'cloze') {
       return Boolean(draft.front.trim() && extractClozeAnswers(draft.front).length > 0);
-    }
-    if (draft.type === 'image') {
-      return Boolean(draft.imageDataUrl);
     }
     if (draft.type === 'image-occlusion') {
       return Boolean(draft.imageDataUrl && draft.occlusionRects.length > 0);
@@ -410,24 +484,42 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
     const mediaMap: Record<string, string> = {};
     let mediaIndex = 0;
 
+    const addMediaDataUrl = (dataUrl?: string): string => {
+      if (!dataUrl || !dataUrl.startsWith('data:image/')) return '';
+      const commaIdx = dataUrl.indexOf(',');
+      if (commaIdx === -1) return '';
+      const header = dataUrl.slice(5, commaIdx);
+      const base64 = dataUrl.slice(commaIdx + 1);
+      if (!base64) return '';
+      const ext = header.includes('jpeg') || header.includes('jpg')
+        ? 'jpg'
+        : header.includes('webp')
+        ? 'webp'
+        : 'png';
+      const fileName = `lexicon-card-${mediaIndex}.${ext}`;
+      zip.file(String(mediaIndex), base64, { base64: true });
+      mediaMap[String(mediaIndex)] = fileName;
+      mediaIndex += 1;
+      return `<br><img src="${fileName}" />`;
+    };
+
     const ankiLines = flashcards.map((c) => {
-      let mediaTag = '';
-      if (c.imageDataUrl && c.imageDataUrl.startsWith('data:image/')) {
-        const base64 = c.imageDataUrl.split(',')[1];
-        if (base64) {
-          const fileName = `lexicon-card-${mediaIndex}.png`;
-          zip.file(String(mediaIndex), base64, { base64: true });
-          mediaMap[String(mediaIndex)] = fileName;
-          mediaTag = `<br><img src="${fileName}" />`;
-          mediaIndex += 1;
-        }
-      }
+      const primaryMedia = addMediaDataUrl(c.imageDataUrl);
+      const backExtraMedia = addMediaDataUrl(c.backImageDataUrl);
       const pLabel = getStudyPageInfo(doc, c.page).label;
       const frontText = c.front.replace(/\t|\n/g, ' ');
       const backText = c.back.replace(/\t|\n/g, ' ');
-      const frontOut = c.imageSide === 'back' ? frontText : `${frontText}${mediaTag}`;
-      const backOut = c.imageSide === 'back' ? `${backText}${mediaTag}` : backText;
-      return `${frontOut}\t${backOut} [p. ${pLabel}]`;
+      const frontOut =
+        c.imageSide === 'back' ? frontText : `${frontText}${primaryMedia}`;
+      const backOut =
+        c.imageSide === 'back'
+          ? `${backText}${primaryMedia}${backExtraMedia}`
+          : `${backText}${backExtraMedia}`;
+      const tagCol = [
+        ...(c.tags ?? []).map((t) => t.replace(/\s+/g, '_')),
+        ...(c.deck ? [`deck::${c.deck.replace(/\s+/g, '_')}`] : []),
+      ].join(' ');
+      return `${frontOut}\t${backOut} [p. ${pLabel}]\t${tagCol}`;
     });
 
     zip.file('media', JSON.stringify(mediaMap));
@@ -440,10 +532,13 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
           cardCount: flashcards.length,
           cards: flashcards.map((c) => ({
             type: c.type,
+            deck: c.deck || undefined,
             front: c.front,
             back: c.back,
             page: c.page,
             imageSide: c.imageSide ?? 'front',
+            hasBackImage: Boolean(c.backImageDataUrl),
+            tags: c.tags ?? [],
             sourceQuote: c.sourceQuote,
             occlusionRects: c.occlusionRects ?? [],
             occlusionMode: c.occlusionMode,
@@ -468,7 +563,7 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
   };
 
   const renderCardImage = (
@@ -596,15 +691,30 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
           data-ui-id="panel-flashcards-review"
           className="flex-1 overflow-y-auto p-3 flex flex-col gap-3 bg-metro-bg"
         >
+          {/* Deck & Subdeck Collapsible Tree Picker */}
+          {onSelectDeck && (flashcards.length > 0 || savedDecks.length > 0) && (
+            <DeckTreePicker
+              cards={flashcards}
+              savedDecks={savedDecks}
+              selectedDeck={selectedDeck}
+              onSelectDeck={(deckPath) => {
+                onSelectDeck(deckPath);
+                setSelectedReviewId(null);
+              }}
+              onCreateDeck={onCreateDeck}
+              onRenameDeck={onRenameDeck}
+              onDeleteDeck={onDeleteDeck}
+            />
+          )}
+
           {/* Icon-Only Card Type Filter Bar */}
           {flashcards.length > 0 && (
-            <div className="grid grid-cols-5 border border-metro-border bg-metro-surface rounded-[2px] shrink-0 overflow-hidden">
+            <div className="grid grid-cols-4 border border-metro-border bg-metro-surface rounded-[2px] shrink-0 overflow-hidden">
               {(
                 [
                   { id: 'all' as CardFilterType, label: 'All cards', icon: LayoutGrid },
-                  { id: 'qa' as CardFilterType, label: 'Front / Back', icon: FlipHorizontal2 },
+                  { id: 'qa' as CardFilterType, label: 'Card (Front/Back & Images)', icon: FlipHorizontal2 },
                   { id: 'cloze' as CardFilterType, label: 'Cloze', icon: TextCursorInput },
-                  { id: 'image' as CardFilterType, label: 'Image', icon: ImageIcon },
                   { id: 'image-occlusion' as CardFilterType, label: 'Occlusion', icon: ScanEye },
                 ] as const
               ).map((item, idx) => {
@@ -832,7 +942,7 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
                         <button
                           type="button"
                           onClick={() => setCardRevealed(true)}
-                          title="Show answer (Space)"
+                          title={`Show answer (${formatShortcutBinding(sc.revealCard)})`}
                           aria-label="Show answer"
                           className="flex-1 h-8 border border-metro-ink bg-metro-surface text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
                         >
@@ -903,10 +1013,10 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
                 <div data-ui-id="srs-rating-buttons" className="grid grid-cols-4 gap-1">
                   {(
                     [
-                      { rating: 0 as SrsRating, label: 'Again (1)', icon: RotateCcw, tone: 'text-metro-danger' },
-                      { rating: 1 as SrsRating, label: 'Hard (2)', icon: Minus, tone: 'text-metro-warn' },
-                      { rating: 2 as SrsRating, label: 'Good (3)', icon: Check, tone: 'text-metro-accent' },
-                      { rating: 3 as SrsRating, label: 'Easy (4)', icon: ChevronsUp, tone: 'text-metro-success' },
+                      { rating: 0 as SrsRating, label: `Again (${formatShortcutBinding(sc.rateAgain)})`, icon: RotateCcw, tone: 'text-metro-danger' },
+                      { rating: 1 as SrsRating, label: `Hard (${formatShortcutBinding(sc.rateHard)})`, icon: Minus, tone: 'text-metro-warn' },
+                      { rating: 2 as SrsRating, label: `Good (${formatShortcutBinding(sc.rateGood)})`, icon: Check, tone: 'text-metro-accent' },
+                      { rating: 3 as SrsRating, label: `Easy (${formatShortcutBinding(sc.rateEasy)})`, icon: ChevronsUp, tone: 'text-metro-success' },
                     ] as const
                   ).map((btn) => {
                     const Icon = btn.icon;
@@ -1004,9 +1114,9 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
                       }`}
                     >
                       <div className="flex items-center gap-2 min-w-0 flex-1">
-                        {c.imageDataUrl ? (
+                        {c.imageDataUrl || c.backImageDataUrl ? (
                           <img
-                            src={c.imageDataUrl}
+                            src={c.imageDataUrl || c.backImageDataUrl}
                             alt=""
                             className="w-6 h-6 object-cover border border-metro-border rounded-[1px] shrink-0 bg-white"
                           />
@@ -1015,14 +1125,19 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
                         )}
                         <div className="min-w-0 flex-1">
                           <div className="truncate font-medium text-metro-ink">{previewText}</div>
-                          <div className="text-[10px] font-mono tabular-nums text-metro-muted flex items-center gap-1.5">
+                          <div className="text-[10px] font-mono tabular-nums text-metro-muted flex items-center gap-1.5 min-w-0">
                             {c.dueDate <= now ? (
                               <span
-                                className="inline-block w-1.5 h-1.5 rounded-full bg-metro-accent"
+                                className="inline-block w-1.5 h-1.5 rounded-full bg-metro-accent shrink-0"
                                 title="Due"
                               />
                             ) : (
-                              <span>{c.interval}d</span>
+                              <span className="shrink-0">{c.interval}d</span>
+                            )}
+                            {c.deck && (
+                              <span className="truncate text-[9.5px] opacity-75" title={c.deck}>
+                                {getDeckLeafName(c.deck)}
+                              </span>
                             )}
                           </div>
                         </div>
@@ -1073,9 +1188,10 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
       {activeTab === 'create' && (
         <div
           data-ui-id="panel-flashcards-create"
+          onPaste={handleComposerPaste}
           className="flex-1 overflow-y-auto p-3 flex flex-col gap-3 bg-metro-bg"
         >
-          {/* Hidden local image upload input */}
+          {/* Hidden local image upload input (used by Occlusion replace) */}
           <input
             ref={imageUploadRef}
             type="file"
@@ -1084,18 +1200,27 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
             className="hidden"
           />
 
-          {/* 4-Card-Type Icon-Only Segmented Selector */}
-          <div className="grid grid-cols-4 border border-metro-border bg-metro-surface rounded-[2px] shrink-0 overflow-hidden">
+          {pasteNotice && (
+            <div className="px-2.5 py-1 border border-metro-accent bg-metro-accent-soft text-[11px] font-mono text-metro-accent rounded-[2px] flex items-center gap-1.5 shrink-0">
+              <Check className="w-3 h-3 shrink-0" />
+              <span>{pasteNotice}</span>
+            </div>
+          )}
+
+          {/* 3-Card-Type Icon-Only Segmented Selector (Unified Card + Cloze + Occlusion) */}
+          <div className="grid grid-cols-3 border border-metro-border bg-metro-surface rounded-[2px] shrink-0 overflow-hidden">
             {(
               [
-                { id: 'qa' as ComposerCardType, label: 'Front / Back', icon: FlipHorizontal2 },
+                { id: 'qa' as ComposerCardType, label: 'Card (Front/Back & Images)', icon: FlipHorizontal2 },
                 { id: 'cloze' as ComposerCardType, label: 'Cloze', icon: TextCursorInput },
-                { id: 'image' as ComposerCardType, label: 'Image', icon: ImageIcon },
                 { id: 'image-occlusion' as ComposerCardType, label: 'Occlusion', icon: ScanEye },
               ] as const
             ).map((item, idx) => {
               const Icon = item.icon;
-              const active = draft.type === item.id;
+              const active =
+                item.id === 'qa'
+                  ? draft.type === 'qa' || draft.type === 'image'
+                  : draft.type === item.id;
               return (
                 <button
                   key={item.id}
@@ -1104,7 +1229,7 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
                   title={item.label}
                   aria-label={item.label}
                   aria-pressed={active}
-                  className={`h-7 flex items-center justify-center cursor-pointer ${
+                  className={`h-7 flex items-center justify-center gap-1.5 text-[11px] font-medium cursor-pointer ${
                     idx > 0 ? 'border-l border-metro-border' : ''
                   } ${
                     active
@@ -1112,93 +1237,65 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
                       : 'text-metro-muted hover:text-metro-ink'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
+                  <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{item.id === 'qa' ? 'Card' : item.label}</span>
                 </button>
               );
             })}
           </div>
 
-          {/* MODE A: FRONT / BACK */}
-          {draft.type === 'qa' && (
+          {/* MODE A: UNIFIED CARD (FRONT / BACK WITH OPTIONAL IMAGES ON BOTH SIDES) */}
+          {(draft.type === 'qa' || draft.type === 'image') && (
             <div className="space-y-2.5">
-              <textarea
-                rows={3}
-                value={draft.front}
-                onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
-                placeholder="Front"
-                aria-label="Front"
-                className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
-              />
+              <div className="space-y-1">
+                <textarea
+                  rows={3}
+                  value={draft.front}
+                  onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
+                  placeholder="Front (Ctrl/Cmd+V to paste image)"
+                  aria-label="Front"
+                  className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
+                />
+                <CardImageSlot
+                  imageDataUrl={draft.imageDataUrl}
+                  onChangeImage={(url) =>
+                    onChangeDraft({
+                      ...draft,
+                      imageDataUrl: url,
+                      imageSide: 'front',
+                      page: draft.page || currentPage,
+                    })
+                  }
+                  onRequestSnip={() => onRequestPdfSnip('image')}
+                  label="Front image"
+                  compact
+                  previewMaxHeightClass="max-h-28"
+                />
+              </div>
 
-              <textarea
-                rows={4}
-                value={draft.back}
-                onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
-                placeholder="Back"
-                aria-label="Back"
-                className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
-              />
-
-              {/* Optional Image Attachment */}
-              <div className="space-y-1.5 pt-1 border-t border-metro-border">
-                <div className="flex items-center justify-between gap-2">
-                  <ImageIcon className="w-3.5 h-3.5 text-metro-muted" />
-                  <div className="flex items-center gap-1">
-                    <button
-                      type="button"
-                      onClick={() => onRequestPdfSnip('image')}
-                      title="Snip PDF"
-                      aria-label="Snip PDF"
-                      className="h-7 w-7 border border-metro-border bg-metro-surface text-metro-accent hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
-                    >
-                      <Scissors className="w-3.5 h-3.5" />
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => imageUploadRef.current?.click()}
-                      title="Upload image"
-                      aria-label="Upload image"
-                      className="h-7 w-7 border border-metro-border bg-metro-surface text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
-                    >
-                      <Upload className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                </div>
-
-                {draft.imageDataUrl && (
-                  <div className="border border-metro-border bg-metro-surface p-2 rounded-[2px] space-y-2">
-                    <img
-                      src={draft.imageDataUrl}
-                      alt="Attached flashcard image"
-                      className="max-h-32 w-auto mx-auto border border-metro-border bg-white"
-                    />
-                    <div className="flex items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onChangeDraft({
-                            ...draft,
-                            imageSide: draft.imageSide === 'front' ? 'back' : 'front',
-                          })
-                        }
-                        title={`Image on ${draft.imageSide === 'front' ? 'Front' : 'Back'} — click to flip`}
-                        className="h-6 px-2 border border-metro-border bg-metro-bg text-metro-ink text-[10px] font-mono font-bold rounded-[2px] flex items-center gap-1 cursor-pointer"
-                      >
-                        <FlipHorizontal2 className="w-3 h-3 text-metro-accent" />
-                        <span>{draft.imageSide === 'front' ? 'F' : 'B'}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onChangeDraft({ ...draft, imageDataUrl: undefined })}
-                        title="Remove image"
-                        aria-label="Remove image"
-                        className="h-6 w-6 flex items-center justify-center text-metro-muted hover:text-metro-danger cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                )}
+              <div className="space-y-1">
+                <textarea
+                  ref={backTextareaRef}
+                  rows={3}
+                  value={draft.back}
+                  onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
+                  placeholder="Back (Ctrl/Cmd+V to paste image)"
+                  aria-label="Back"
+                  className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
+                />
+                <CardImageSlot
+                  imageDataUrl={draft.backImageDataUrl}
+                  onChangeImage={(url) =>
+                    onChangeDraft({
+                      ...draft,
+                      backImageDataUrl: url,
+                      page: draft.page || currentPage,
+                    })
+                  }
+                  label="Back image"
+                  compact
+                  previewMaxHeightClass="max-h-28"
+                />
               </div>
             </div>
           )}
@@ -1277,95 +1374,27 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
                 aria-label="Extra note"
                 className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
               />
-            </div>
-          )}
 
-          {/* MODE C: IMAGE CARD */}
-          {draft.type === 'image' && (
-            <div className="space-y-2.5">
-              {!draft.imageDataUrl ? (
-                <div className="border border-dashed border-metro-border bg-metro-surface py-6 px-4 rounded-[2px] flex items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onRequestPdfSnip('image')}
-                    title="Snip from PDF"
-                    aria-label="Snip from PDF"
-                    className="h-9 w-9 border border-metro-accent bg-metro-accent text-metro-accent-ink rounded-[2px] flex items-center justify-center cursor-pointer"
-                  >
-                    <Scissors className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => imageUploadRef.current?.click()}
-                    title="Upload image"
-                    aria-label="Upload image"
-                    className="h-9 w-9 border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
-                  >
-                    <Upload className="w-4 h-4" />
-                  </button>
-                </div>
-              ) : (
-                <div className="border border-metro-border bg-metro-surface p-2 rounded-[2px] space-y-2">
-                  <img
-                    src={draft.imageDataUrl}
-                    alt="Image flashcard preview"
-                    className="max-h-44 w-auto mx-auto border border-metro-border bg-white"
-                  />
-                  <div className="flex items-center justify-between gap-2">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        onChangeDraft({
-                          ...draft,
-                          imageSide: draft.imageSide === 'front' ? 'back' : 'front',
-                        })
-                      }
-                      title={`Image on ${draft.imageSide === 'front' ? 'Front' : 'Back'} — click to flip`}
-                      className="h-6 px-2 border border-metro-border bg-metro-bg text-metro-ink text-[10px] font-mono font-bold rounded-[2px] flex items-center gap-1 cursor-pointer"
-                    >
-                      <FlipHorizontal2 className="w-3 h-3 text-metro-accent" />
-                      <span>{draft.imageSide === 'front' ? 'F' : 'B'}</span>
-                    </button>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => onRequestPdfSnip('image')}
-                        title="Re-snip from PDF"
-                        aria-label="Re-snip from PDF"
-                        className="h-6 w-6 flex items-center justify-center text-metro-accent hover:bg-metro-bg rounded-[2px] cursor-pointer"
-                      >
-                        <Scissors className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onChangeDraft({ ...draft, imageDataUrl: undefined })}
-                        title="Remove image"
-                        aria-label="Remove image"
-                        className="h-6 w-6 flex items-center justify-center text-metro-muted hover:text-metro-danger rounded-[2px] cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              <input
-                type="text"
-                value={draft.front}
-                onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
-                placeholder="Front"
-                aria-label="Front prompt"
-                className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
-              />
-
-              <textarea
-                rows={3}
-                value={draft.back}
-                onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
-                placeholder="Back"
-                aria-label="Back answer"
-                className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
+              <CardImageSlot
+                imageDataUrl={draft.imageDataUrl}
+                onChangeImage={(url) =>
+                  onChangeDraft({
+                    ...draft,
+                    imageDataUrl: url,
+                    page: draft.page || currentPage,
+                  })
+                }
+                onRequestSnip={() => onRequestPdfSnip('image')}
+                imageSide={draft.imageSide}
+                onToggleSide={() =>
+                  onChangeDraft({
+                    ...draft,
+                    imageSide: draft.imageSide === 'front' ? 'back' : 'front',
+                  })
+                }
+                label="Optional image"
+                compact
+                previewMaxHeightClass="max-h-28"
               />
             </div>
           )}
@@ -1374,26 +1403,19 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
           {draft.type === 'image-occlusion' && (
             <div className="space-y-2.5">
               {!draft.imageDataUrl ? (
-                <div className="border border-dashed border-metro-border bg-metro-surface py-6 px-4 rounded-[2px] flex items-center justify-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => onRequestPdfSnip('occlusion')}
-                    title="Snip diagram"
-                    aria-label="Snip diagram"
-                    className="h-9 w-9 border border-metro-accent bg-metro-accent text-metro-accent-ink rounded-[2px] flex items-center justify-center cursor-pointer"
-                  >
-                    <Scissors className="w-4 h-4" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => imageUploadRef.current?.click()}
-                    title="Upload diagram"
-                    aria-label="Upload diagram"
-                    className="h-9 w-9 border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
-                  >
-                    <Upload className="w-4 h-4" />
-                  </button>
-                </div>
+                <CardImageSlot
+                  imageDataUrl={undefined}
+                  onChangeImage={(url) =>
+                    onChangeDraft({
+                      ...draft,
+                      imageDataUrl: url,
+                      page: draft.page || currentPage,
+                    })
+                  }
+                  onRequestSnip={() => onRequestPdfSnip('occlusion')}
+                  label="Occlusion diagram"
+                  dropzone
+                />
               ) : (
                 <div className="space-y-2">
                   <div className="grid grid-cols-3 border border-metro-border bg-metro-bg rounded-[2px] overflow-hidden">
@@ -1471,6 +1493,45 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
                         className="h-6 w-6 border border-metro-border bg-metro-surface text-metro-danger rounded-[2px] flex items-center justify-center disabled:opacity-35 cursor-pointer"
                       >
                         <Trash2 className="w-3 h-3" />
+                      </button>
+                      <span className="w-px h-4 bg-metro-border mx-0.5" aria-hidden="true" />
+                      <button
+                        type="button"
+                        onClick={() => onRequestPdfSnip('occlusion')}
+                        title="Replace with PDF snip"
+                        aria-label="Replace diagram with PDF snip"
+                        className="h-6 w-6 border border-metro-border bg-metro-surface text-metro-accent hover:border-metro-accent rounded-[2px] flex items-center justify-center cursor-pointer"
+                      >
+                        <Scissors className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => imageUploadRef.current?.click()}
+                        title="Replace diagram image"
+                        aria-label="Replace diagram image"
+                        className="h-6 w-6 border border-metro-border bg-metro-surface text-metro-ink hover:border-metro-accent rounded-[2px] flex items-center justify-center cursor-pointer"
+                      >
+                        <Upload className="w-3 h-3" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedInlineMaskIdx(null);
+                          onChangeDraft({
+                            ...draft,
+                            imageDataUrl: undefined,
+                            occlusionRects: [],
+                            occlusionLabels: [],
+                            occlusionGroups: [],
+                            occlusionTargetIndices: [],
+                            occlusionTargetIndex: undefined,
+                          });
+                        }}
+                        title="Remove diagram"
+                        aria-label="Remove diagram"
+                        className="h-6 w-6 border border-metro-border bg-metro-surface text-metro-muted hover:text-metro-danger hover:border-metro-danger rounded-[2px] flex items-center justify-center cursor-pointer"
+                      >
+                        <X className="w-3 h-3" />
                       </button>
                     </div>
                   </div>
@@ -1724,8 +1785,14 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
             </div>
           )}
 
-          {/* Custom Tags for Draft */}
-          <div className="pt-1">
+          {/* Deck / Subdeck Assignment */}
+          <div className="pt-1 space-y-2">
+            <DeckInput
+              value={draft.deck ?? ''}
+              cards={flashcards}
+              savedDecks={savedDecks}
+              onChange={(deck) => onChangeDraft({ ...draft, deck })}
+            />
             <TagEditor
               tags={draft.tags ?? []}
               availableTags={availableTags}

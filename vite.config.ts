@@ -6,7 +6,7 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
-    base: process.env.GITHUB_ACTIONS ? './' : '/',
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
@@ -65,6 +65,49 @@ export default defineConfig(() => {
           const distAssets = path.resolve(distDir, 'src/assets');
           if (fs.existsSync(distDir) && fs.existsSync(srcAssets)) {
             fs.cpSync(srcAssets, distAssets, {recursive: true, force: true});
+          }
+        },
+      },
+      // Copy root sw.js and manifest.json into dist/ so GitHub Pages serves the exact
+      // version-bumped root files relative to index.html.
+      {
+        name: 'copy-pwa-root-files',
+        configureServer(server) {
+          server.middlewares.use('/manifest.json', (_req, res, next) => {
+            const manifestPath = path.resolve(__dirname, 'manifest.json');
+            if (!fs.existsSync(manifestPath)) return next();
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            fs.createReadStream(manifestPath).pipe(res);
+          });
+        },
+        closeBundle(error?: Error): void {
+          if (error) return;
+          const distDir = path.resolve(__dirname, 'dist');
+          if (!fs.existsSync(distDir)) return;
+          for (const file of ['sw.js', 'manifest.json']) {
+            const srcFile = path.resolve(__dirname, file);
+            if (fs.existsSync(srcFile)) {
+              fs.copyFileSync(srcFile, path.resolve(distDir, file));
+            }
+          }
+          const distHtmlPath = path.resolve(distDir, 'index.html');
+          if (fs.existsSync(distHtmlPath)) {
+            const html = fs.readFileSync(distHtmlPath, 'utf8');
+            const patched = html.replace(
+              /href="\.\/assets\/manifest-[^"]+\.json"/,
+              'href="./manifest.json"'
+            );
+            if (patched !== html) {
+              fs.writeFileSync(distHtmlPath, patched, 'utf8');
+            }
+          }
+          const assetsDir = path.resolve(distDir, 'assets');
+          if (fs.existsSync(assetsDir)) {
+            for (const entry of fs.readdirSync(assetsDir)) {
+              if (/^manifest-[^.]+\.json$/.test(entry)) {
+                fs.rmSync(path.resolve(assetsDir, entry), {force: true});
+              }
+            }
           }
         },
       },

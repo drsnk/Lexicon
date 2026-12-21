@@ -127,7 +127,7 @@ export const ToolsInfoModal: React.FC<ToolsInfoModalProps> = ({
     {
       icon: <BookOpenText className="w-4 h-4" />,
       name: 'Study Drawer',
-      description: 'Outline, Marks, and Core Concepts.',
+      description: 'Outline and Marks.',
     },
     {
       icon: <Settings className="w-4 h-4" />,

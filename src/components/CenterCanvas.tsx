@@ -633,6 +633,92 @@ function resolveTextCaret(
   return { node: tn, offset: getOffsetInTextNode(tn, clientX) };
 }
 
+/**
+ * Strict hit-test to distinguish directly pressing on PDF text glyphs
+ * vs pressing on empty space, diagrams, charts, or margins.
+ */
+function resolveDirectTextCaret(
+  clientX: number,
+  clientY: number,
+  textLayer: HTMLDivElement | null
+): TextCaretPoint | null {
+  if (!textLayer) return null;
+  const spans = textLayer.children;
+  const padX = 4;
+  const padY = 3;
+  for (let i = 0; i < spans.length; i++) {
+    const el = spans[i] as HTMLElement;
+    const fc = el.firstChild;
+    if (!fc || fc.nodeType !== Node.TEXT_NODE || !fc.textContent?.trim()) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    if (
+      clientX >= r.left - padX &&
+      clientX <= r.right + padX &&
+      clientY >= r.top - padY &&
+      clientY <= r.bottom + padY
+    ) {
+      const tn = fc as Text;
+      return { node: tn, offset: getOffsetInTextNode(tn, clientX) };
+    }
+  }
+  return null;
+}
+
+function buildWordRangeAtCaret(caret: TextCaretPoint): Range | null {
+  const text = caret.node.textContent ?? '';
+  if (!text) return null;
+  const wordChar = /[\p{L}\p{N}_'-]/u;
+  const len = text.length;
+  let start = Math.max(0, Math.min(len, caret.offset));
+  let end = start;
+  if (start > 0 && (start >= len || !wordChar.test(text[start])) && wordChar.test(text[start - 1])) {
+    start -= 1;
+    end = start;
+  }
+  if (!wordChar.test(text[start] ?? '')) {
+    return null;
+  }
+  while (start > 0 && wordChar.test(text[start - 1])) start -= 1;
+  while (end < len && wordChar.test(text[end])) end += 1;
+  if (end <= start) return null;
+  const range = document.createRange();
+  range.setStart(caret.node, start);
+  range.setEnd(caret.node, end);
+  return range;
+}
+
+function buildLineRangeAtCaret(caret: TextCaretPoint, textLayer: HTMLDivElement | null): Range | null {
+  if (!textLayer) return null;
+  const anchorEl = caret.node.parentElement;
+  if (!anchorEl) return null;
+  const anchorRect = anchorEl.getBoundingClientRect();
+  const midY = anchorRect.top + anchorRect.height * 0.5;
+  const tol = Math.max(6, anchorRect.height * 0.6);
+
+  const lineSpans: Array<{ node: Text; left: number }> = [];
+  const spans = textLayer.children;
+  for (let i = 0; i < spans.length; i++) {
+    const el = spans[i] as HTMLElement;
+    const fc = el.firstChild;
+    if (!fc || fc.nodeType !== Node.TEXT_NODE || !fc.textContent) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) continue;
+    const sMid = r.top + r.height * 0.5;
+    if (Math.abs(sMid - midY) <= tol) {
+      lineSpans.push({ node: fc as Text, left: r.left });
+    }
+  }
+  if (lineSpans.length === 0) return null;
+  lineSpans.sort((a, b) => a.left - b.left);
+  const first = lineSpans[0].node;
+  const last = lineSpans[lineSpans.length - 1].node;
+  const range = document.createRange();
+  range.setStart(first, 0);
+  range.setEnd(last, last.textContent?.length ?? 0);
+  return range;
+}
+
 interface PdfPageCanvasProps {
   pdfProxy: PDFDocumentProxy;
   docId: string;
@@ -667,7 +753,12 @@ interface PdfPageCanvasProps {
   onOpenPinOcclusion?: (pin: FocusPinRecord) => void;
   availableTags?: string[];
   onStylusInputEvent: (pointerType: string, pressure: number) => void;
-  onRangeSelected: (page: number, range: Range | null, surfaceEl: HTMLDivElement | null) => void;
+  onRangeSelected: (
+    page: number,
+    range: Range | null,
+    surfaceEl: HTMLDivElement | null,
+    allowDuringWriting?: boolean
+  ) => void;
   onSaveInkStroke: (stroke: InkStrokeRecord) => void;
   onDeleteInkStroke: (id: string) => void;
   onCompleteDragBox: (
@@ -750,15 +841,33 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
     const medianTextHeightRef = useRef<number>(0.016);
     const activePointerIdRef = useRef<number | null>(null);
     const activeTouchCountRef = useRef<Set<number>>(new Set());
-    const stylusSelectionRef = useRef<{
+    const smartDragRef = useRef<{
       pointerId: number;
+      pointerType: string;
+      kind: 'text' | 'box';
       anchor: TextCaretPoint | null;
       startX: number;
       startY: number;
+      startNormX: number;
+      startNormY: number;
       moved: boolean;
+      allowDuringWriting: boolean;
       liveRange: Range | null;
+      liveBox: NormalizedRect | null;
     } | null>(null);
+    const stylusHoldRef = useRef<{
+      pointerId: number;
+      startX: number;
+      startY: number;
+      clientX: number;
+      clientY: number;
+      targetEl: HTMLElement | null;
+      timer: number;
+    } | null>(null);
+    const lastClickRef = useRef<{ time: number; x: number; y: number; count: number } | null>(null);
     const [liveSelectionRects, setLiveSelectionRects] = useState<NormalizedRect[] | null>(null);
+    const [liveBoxRect, setLiveBoxRect] = useState<NormalizedRect | null>(null);
+    const [holdReticle, setHoldReticle] = useState<{ x: number; y: number } | null>(null);
     const lastRenderedRef = useRef<{ proxy: PDFDocumentProxy; page: number; width: number } | null>(
       null
     );
@@ -817,9 +926,13 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       writingConfig.stylusOnly,
     ]);
 
-    // Release GPU canvas backing store immediately when a page tile unmounts from the window
+    // Release GPU canvas backing store & pending stylus hold timer when a page tile unmounts
     useEffect(() => {
       return () => {
+        if (stylusHoldRef.current) {
+          window.clearTimeout(stylusHoldRef.current.timer);
+          stylusHoldRef.current = null;
+        }
         const canvas = canvasRef.current;
         if (canvas) {
           canvas.width = 0;
@@ -1114,34 +1227,110 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       return false;
     };
 
+    const clearStylusHoldTimer = () => {
+      if (stylusHoldRef.current) {
+        window.clearTimeout(stylusHoldRef.current.timer);
+        stylusHoldRef.current = null;
+      }
+      setHoldReticle(null);
+    };
+
+    const startSmartSelectionDrag = (
+      pointerId: number,
+      pointerType: string,
+      clientX: number,
+      clientY: number,
+      captureTarget: HTMLElement | null,
+      allowDuringWriting: boolean,
+      clickDetail = 1
+    ) => {
+      const surf = surfaceRef.current;
+      if (!surf) return;
+      const box = surf.getBoundingClientRect();
+      const startNormX = Math.max(0, Math.min(1, (clientX - box.left) / box.width));
+      const startNormY = Math.max(0, Math.min(1, (clientY - box.top) / box.height));
+      const directCaret = resolveDirectTextCaret(clientX, clientY, textLayerRef.current);
+
+      // Mouse double-click selects the word; triple-click selects the full line cleanly
+      if (pointerType === 'mouse' && directCaret && clickDetail >= 2) {
+        const range =
+          clickDetail >= 3
+            ? buildLineRangeAtCaret(directCaret, textLayerRef.current)
+            : buildWordRangeAtCaret(directCaret);
+        if (range) {
+          window.getSelection()?.removeAllRanges();
+          onRangeSelected(pageNumber, range, surf, allowDuringWriting);
+          return;
+        }
+      }
+
+      smartDragRef.current = {
+        pointerId,
+        pointerType,
+        kind: directCaret ? 'text' : 'box',
+        anchor: directCaret,
+        startX: clientX,
+        startY: clientY,
+        startNormX,
+        startNormY,
+        moved: false,
+        allowDuringWriting,
+        liveRange: null,
+        liveBox: null,
+      };
+      setLiveBoxRect(null);
+      if (captureTarget) {
+        try {
+          captureTarget.setPointerCapture(pointerId);
+        } catch {
+          // ignore if element cannot capture
+        }
+      }
+    };
+
     const handleInkPointerDown = (e: React.PointerEvent) => {
       if (dragMode !== 'none' || !surfaceRef.current) return;
-      if ((e.target as HTMLElement).closest('button, input, textarea')) return;
+      if (
+        (e.target as HTMLElement).closest(
+          'button, input, textarea, a, [data-inline-note-card], [data-ui-id="selection-context-pill"], [data-ui-id="region-tag-editor"]'
+        )
+      ) {
+        return;
+      }
 
       if (e.pointerType === 'touch') {
         activeTouchCountRef.current.add(e.pointerId);
       }
 
       if (isRejectedByPalmOrStylusFilter(e)) {
-        // When stylus is in Selection mode, drive crisp drag-to-select across textLayer spans
-        // so dragging the pen selects text instead of scrolling the page.
-        if (e.pointerType === 'pen') {
+        // Mouse left-click & drag OR Stylus in Selection mode:
+        // On text -> crisp custom text selection; on empty space -> marquee region box selection.
+        if (e.pointerType === 'pen' || (e.pointerType === 'mouse' && e.button === 0)) {
           e.preventDefault();
           e.stopPropagation();
-          const anchor = resolveTextCaret(e.clientX, e.clientY, textLayerRef.current);
-          stylusSelectionRef.current = {
-            pointerId: e.pointerId,
-            anchor,
-            startX: e.clientX,
-            startY: e.clientY,
-            moved: false,
-            liveRange: null,
+          // Track click cadence ourselves because PointerEvent.detail is 0 in several browsers
+          const nowTs = Date.now();
+          const prevClick = lastClickRef.current;
+          const isChain =
+            prevClick &&
+            nowTs - prevClick.time < 420 &&
+            Math.hypot(e.clientX - prevClick.x, e.clientY - prevClick.y) < 10;
+          const clickCount = isChain ? prevClick.count + 1 : 1;
+          lastClickRef.current = {
+            time: nowTs,
+            x: e.clientX,
+            y: e.clientY,
+            count: clickCount > 3 ? 1 : clickCount,
           };
-          try {
-            (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-          } catch {
-            // ignore if element cannot capture
-          }
+          startSmartSelectionDrag(
+            e.pointerId,
+            e.pointerType,
+            e.clientX,
+            e.clientY,
+            e.currentTarget as HTMLElement,
+            false,
+            lastClickRef.current.count
+          );
         }
         return; // Let fingers scroll & palm rest harmlessly
       }
@@ -1168,6 +1357,56 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       } catch {
         // ignore if element cannot capture
+      }
+
+      // Stylus hold-and-drag in Annotate mode:
+      // Writing starts immediately on movement, while holding still (~300ms) switches this
+      // gesture into Selection mode (empty space -> box select, text -> text select).
+      if (isPen && inkTool !== 'eraser') {
+        clearStylusHoldTimer();
+        const pid = e.pointerId;
+        const cx = e.clientX;
+        const cy = e.clientY;
+        const targetEl = e.currentTarget as HTMLElement;
+        const timer = window.setTimeout(() => {
+          const pending = stylusHoldRef.current;
+          if (!pending || pending.pointerId !== pid || activePointerIdRef.current !== pid) return;
+          // Cancel the tentative ink dot so hold-and-drag leaves zero stray ink
+          const holdClientX = pending.clientX;
+          const holdClientY = pending.clientY;
+          activePointerIdRef.current = null;
+          lockedLineRef.current = null;
+          livePointsRef.current = [];
+          setLivePoints(null);
+          stylusHoldRef.current = null;
+          const curSurf = surfaceRef.current;
+          if (curSurf) {
+            const curBox = curSurf.getBoundingClientRect();
+            setHoldReticle({
+              x: Math.max(0, Math.min(1, (holdClientX - curBox.left) / curBox.width)),
+              y: Math.max(0, Math.min(1, (holdClientY - curBox.top) / curBox.height)),
+            });
+          } else {
+            setHoldReticle({ x, y });
+          }
+          if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+            try {
+              navigator.vibrate(10);
+            } catch {
+              // ignore unsupported vibrate
+            }
+          }
+          startSmartSelectionDrag(pid, 'pen', holdClientX, holdClientY, targetEl, true, 1);
+        }, 300);
+        stylusHoldRef.current = {
+          pointerId: pid,
+          startX: cx,
+          startY: cy,
+          clientX: cx,
+          clientY: cy,
+          targetEl,
+          timer,
+        };
       }
 
       if (inkTool === 'eraser') {
@@ -1204,45 +1443,78 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
     };
 
     const handleInkPointerMove = (e: React.PointerEvent) => {
-      const activeSel = stylusSelectionRef.current;
-      if (activeSel && activeSel.pointerId === e.pointerId) {
-        e.preventDefault();
-        if (!activeSel.moved && Math.hypot(e.clientX - activeSel.startX, e.clientY - activeSel.startY) >= 4) {
-          activeSel.moved = true;
+      // Cancel pending stylus hold timer once user clearly starts writing/drawing
+      if (stylusHoldRef.current && stylusHoldRef.current.pointerId === e.pointerId) {
+        if (
+          Math.hypot(
+            e.clientX - stylusHoldRef.current.startX,
+            e.clientY - stylusHoldRef.current.startY
+          ) > 6
+        ) {
+          clearStylusHoldTimer();
+        } else {
+          stylusHoldRef.current.clientX = e.clientX;
+          stylusHoldRef.current.clientY = e.clientY;
+          // Hold still: don't grow the tentative ink stroke yet
+          return;
         }
-        if (!activeSel.moved) return;
+      }
+
+      const activeDrag = smartDragRef.current;
+      if (activeDrag && activeDrag.pointerId === e.pointerId) {
+        e.preventDefault();
+        const dist = Math.hypot(e.clientX - activeDrag.startX, e.clientY - activeDrag.startY);
+        const dragThreshold = activeDrag.kind === 'box' ? 6 : 4;
+        if (!activeDrag.moved && dist >= dragThreshold) {
+          activeDrag.moved = true;
+          setHoldReticle(null);
+        }
+        if (!activeDrag.moved) return;
+
+        const surf = surfaceRef.current;
+        if (!surf) return;
+
+        if (activeDrag.kind === 'box') {
+          const box = surf.getBoundingClientRect();
+          const cx = Math.max(0, Math.min(1, (e.clientX - box.left) / box.width));
+          const cy = Math.max(0, Math.min(1, (e.clientY - box.top) / box.height));
+          const nextBox: NormalizedRect = {
+            x: Math.min(activeDrag.startNormX, cx),
+            y: Math.min(activeDrag.startNormY, cy),
+            w: Math.abs(cx - activeDrag.startNormX),
+            h: Math.abs(cy - activeDrag.startNormY),
+          };
+          activeDrag.liveBox = nextBox;
+          setLiveBoxRect(nextBox);
+          return;
+        }
 
         const textLayer = textLayerRef.current;
         const focus = resolveTextCaret(e.clientX, e.clientY, textLayer);
-        if (!activeSel.anchor && focus) {
-          activeSel.anchor = focus;
+        if (!activeDrag.anchor && focus) {
+          activeDrag.anchor = focus;
         }
-        if (activeSel.anchor && focus) {
-          const ordered = compareTextCarets(activeSel.anchor, focus) <= 0;
-          const start = ordered ? activeSel.anchor : focus;
-          const end = ordered ? focus : activeSel.anchor;
+        if (activeDrag.anchor && focus) {
+          const ordered = compareTextCarets(activeDrag.anchor, focus) <= 0;
+          const start = ordered ? activeDrag.anchor : focus;
+          const end = ordered ? focus : activeDrag.anchor;
           try {
             const range = document.createRange();
             range.setStart(start.node, start.offset);
             range.setEnd(end.node, end.offset);
-            activeSel.liveRange = range;
-            // Render our own crisp selection highlight instead of calling window.getSelection(),
-            // which avoids native iOS/Android Copy/Look Up/Translate callout bars & drag handles.
-            const surf = surfaceRef.current;
-            if (surf) {
-              const pageBox = surf.getBoundingClientRect();
-              const rawRects: NormalizedRect[] = Array.from(range.getClientRects())
-                .filter((r) => r.width > 1 && r.height > 1)
-                .map((r) => ({
-                  x: Math.max(0, Math.min(1, (r.left - pageBox.left) / pageBox.width)),
-                  y: Math.max(0, Math.min(1, (r.top - pageBox.top) / pageBox.height)),
-                  w: Math.max(0.01, Math.min(1, r.width / pageBox.width)),
-                  h: Math.max(0.008, Math.min(1, r.height / pageBox.height)),
-                }));
-              setLiveSelectionRects(
-                rawRects.length > 0 ? mergeSameLineHighlightRects(rawRects) : null
-              );
-            }
+            activeDrag.liveRange = range;
+            const pageBox = surf.getBoundingClientRect();
+            const rawRects: NormalizedRect[] = Array.from(range.getClientRects())
+              .filter((r) => r.width > 1 && r.height > 1)
+              .map((r) => ({
+                x: Math.max(0, Math.min(1, (r.left - pageBox.left) / pageBox.width)),
+                y: Math.max(0, Math.min(1, (r.top - pageBox.top) / pageBox.height)),
+                w: Math.max(0.01, Math.min(1, r.width / pageBox.width)),
+                h: Math.max(0.008, Math.min(1, r.height / pageBox.height)),
+              }));
+            setLiveSelectionRects(
+              rawRects.length > 0 ? mergeSameLineHighlightRects(rawRects) : null
+            );
           } catch {
             // ignore transient detached text node
           }
@@ -1302,10 +1574,15 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       if (e.pointerType === 'touch') {
         activeTouchCountRef.current.delete(e.pointerId);
       }
-      const activeSel = stylusSelectionRef.current;
-      if (activeSel && activeSel.pointerId === e.pointerId) {
-        stylusSelectionRef.current = null;
+      if (stylusHoldRef.current && stylusHoldRef.current.pointerId === e.pointerId) {
+        clearStylusHoldTimer();
+      }
+      const activeDrag = smartDragRef.current;
+      if (activeDrag && activeDrag.pointerId === e.pointerId) {
+        smartDragRef.current = null;
         setLiveSelectionRects(null);
+        setLiveBoxRect(null);
+        setHoldReticle(null);
         try {
           (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
         } catch {
@@ -1313,11 +1590,28 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
         }
         if (e.type === 'pointerup') {
           window.getSelection()?.removeAllRanges();
-          onRangeSelected(
-            pageNumber,
-            activeSel.moved ? activeSel.liveRange : null,
-            surfaceRef.current
-          );
+          if (activeDrag.kind === 'box') {
+            const finalRect = activeDrag.liveBox;
+            if (
+              activeDrag.moved &&
+              finalRect &&
+              finalRect.w > 0.02 &&
+              finalRect.h > 0.015 &&
+              canvasRef.current
+            ) {
+              onCompleteDragBox(canvasRef.current, finalRect, pageNumber, 'snip-card');
+            } else {
+              // Short tap/click on empty space dismisses any active selection cleanly
+              onRangeSelected(pageNumber, null, surfaceRef.current, activeDrag.allowDuringWriting);
+            }
+          } else {
+            onRangeSelected(
+              pageNumber,
+              activeDrag.moved ? activeDrag.liveRange : null,
+              surfaceRef.current,
+              activeDrag.allowDuringWriting
+            );
+          }
         }
         return;
       }
@@ -1392,7 +1686,7 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
               top: `-${cropTopPx}px`,
               isolation: 'isolate',
             }}
-            className="relative"
+            className={`relative ${!writingMode && dragMode === 'none' ? 'cursor-crosshair' : ''}`}
           >
             <canvas
               ref={canvasRef}
@@ -2037,6 +2331,30 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
               />
             )}
 
+            {/* Live Smart Empty-Space Marquee Box (Mouse & Stylus) */}
+            {dragMode === 'none' && liveBoxRect && (
+              <div
+                style={{
+                  left: `${liveBoxRect.x * 100}%`,
+                  top: `${liveBoxRect.y * 100}%`,
+                  width: `${liveBoxRect.w * 100}%`,
+                  height: `${liveBoxRect.h * 100}%`,
+                }}
+                className="absolute z-35 pointer-events-none border-2 border-dashed border-metro-accent bg-metro-accent-soft"
+              />
+            )}
+
+            {/* Stylus Hold-to-Select Engagement Reticle */}
+            {holdReticle && (
+              <div
+                style={{
+                  left: `${holdReticle.x * 100}%`,
+                  top: `${holdReticle.y * 100}%`,
+                }}
+                className="absolute z-40 pointer-events-none -translate-x-1/2 -translate-y-1/2 w-6 h-6 rounded-full border-2 border-metro-accent bg-metro-accent-soft/45 animate-ping"
+              />
+            )}
+
             {/* Region Selection / Image Occlusion / OCR Crosshair Layer */}
             {dragMode !== 'none' && (
               <div
@@ -2318,6 +2636,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
 
   const touchStartRef = useRef<{ x: number; y: number; time: number } | null>(null);
   const lastPointerTypeRef = useRef<'mouse' | 'pen' | 'touch' | null>(null);
+  const lastCustomSelectionAtRef = useRef<number>(0);
   const activeTouchPointerIdsRef = useRef<Set<number>>(new Set());
   const touchUnlockTimerRef = useRef<number | null>(null);
   const programmaticScrollRef = useRef(false);
@@ -3044,8 +3363,14 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   );
 
   const handleRangeSelected = useCallback(
-    (page: number, range: Range | null, surfaceEl: HTMLDivElement | null) => {
-      if (dragMode !== 'none' || writingMode) return;
+    (
+      page: number,
+      range: Range | null,
+      surfaceEl: HTMLDivElement | null,
+      allowDuringWriting = false
+    ) => {
+      lastCustomSelectionAtRef.current = Date.now();
+      if (dragMode !== 'none' || (writingMode && !allowDuringWriting)) return;
       applySelectionFromRange(range, surfaceEl, page);
     },
     [dragMode, writingMode, applySelectionFromRange]
@@ -3081,12 +3406,13 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     };
   }, [selectionState]);
 
-  // Handle native text selection (mouse/keyboard) -> snapshot into custom selection overlay & clear browser UI
+  // Handle native text selection (keyboard / fallback) -> snapshot into custom selection overlay & clear browser UI
   const handleMouseUpOrKeyUp = useCallback(
     (e?: React.SyntheticEvent) => {
       if (dragMode !== 'none' || writingMode) return;
-      if (e?.type === 'mouseup' && lastPointerTypeRef.current === 'touch') {
-        return;
+      if (e?.type === 'mouseup') {
+        if (lastPointerTypeRef.current === 'touch') return;
+        if (Date.now() - lastCustomSelectionAtRef.current < 220) return;
       }
       const targetEl = e?.target as HTMLElement | null;
       if (
@@ -3129,6 +3455,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       pageNumber: number,
       mode: DragToolMode
     ) => {
+      lastCustomSelectionAtRef.current = Date.now();
       // Crop high-resolution visual snapshot cleanly clamped to canvas pixel bounds
       const sx = Math.max(0, Math.min(sourceCanvas.width - 1, Math.floor(rect.x * sourceCanvas.width)));
       const sy = Math.max(0, Math.min(sourceCanvas.height - 1, Math.floor(rect.y * sourceCanvas.height)));

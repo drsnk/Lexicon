@@ -9,6 +9,7 @@ interface PluginHostProps {
   activePluginId: AnyPluginId | null;
   enabledPlugins: Record<PluginId, boolean>;
   ctx: PluginHostContext;
+  suppressDrawerRight?: boolean;
   onClose: () => void;
 }
 
@@ -33,6 +34,7 @@ export const PluginHost: React.FC<PluginHostProps> = ({
   activePluginId,
   enabledPlugins,
   ctx,
+  suppressDrawerRight = false,
   onClose,
 }) => {
   const panelRef = useRef<HTMLDivElement>(null);
@@ -54,9 +56,10 @@ export const PluginHost: React.FC<PluginHostProps> = ({
     return getLazyPlugin(manifest.id);
   }, [manifest]);
 
-  // Escape closes popovers/modals cleanly (plugins can stopPropagation if needed)
+  // Escape closes popovers/modals cleanly (docked split-view stays open so Escape can dismiss reader popovers)
   useEffect(() => {
     if (!manifest && !customPlugin) return;
+    if (!customPlugin && manifest?.presentation === 'drawer-right' && suppressDrawerRight) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
         onClose();
@@ -64,7 +67,7 @@ export const PluginHost: React.FC<PluginHostProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [manifest, customPlugin, onClose]);
+  }, [manifest, customPlugin, suppressDrawerRight, onClose]);
 
   // Outside click closes popover presentation only (split-view & modals handle their own chrome)
   useEffect(() => {
@@ -118,6 +121,7 @@ export const PluginHost: React.FC<PluginHostProps> = ({
   );
 
   if (manifest.presentation === 'drawer-right') {
+    if (suppressDrawerRight) return null;
     return (
       <div
         data-ui-id={`plugin-host-${manifest.id}`}

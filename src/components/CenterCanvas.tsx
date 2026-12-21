@@ -1,4 +1,5 @@
 import React, { useEffect, useLayoutEffect, useRef, useState, useCallback, useMemo } from 'react';
+import { createPortal } from 'react-dom';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   ScanText,
@@ -46,8 +47,19 @@ import {
   Library,
   Search,
   FileText,
+  BookMarked,
+  ArrowLeft,
+  ArrowRight,
+  Redo2,
+  Wrench,
+  Hexagon,
 } from 'lucide-react';
+import { getPageRotation } from '../features/reader/pageRotation';
+import { trySnapStrokeToShape } from '../features/ink/shapeSnap';
+import { getMarginNotesForDoc } from '../features/reader/marginNotes';
 import { CaptureDial } from './CaptureDial';
+import { MedicalLookupPopover } from './MedicalLookupPopover';
+import { lookupMedicalTerm, type MedicalLookupResult } from '../utils/medicalLookup';
 import {
   getOcclusionBuckets,
   normalizeOcclusionGroups,
@@ -77,6 +89,26 @@ import {
   type WritingConfig,
 } from '../db/schema';
 import { TagEditor } from './TagEditor';
+import { useSharedReaderTools } from './reader/SharedReaderToolsContext';
+import {
+  acquireRenderSlot,
+  computePdfPageLayout,
+} from '../utils/pdfLayout';
+import {
+  buildLineRangeAtCaret,
+  buildSvgPathFromPoints,
+  buildWordRangeAtCaret,
+  compareTextCarets,
+  detectAutoCropMargins,
+  hitTestStroke,
+  mergeSameLineHighlightRects,
+  rectsOverlap,
+  resolveDirectTextCaret,
+  resolveTextCaret,
+  buildHighlighterBands,
+  type TextCaretPoint,
+  type TextRunMetric,
+} from './reader/readerHelpers';
 
 const EMPTY_HIGHLIGHTS: HighlightRecord[] = [];
 const EMPTY_PINS: FocusPinRecord[] = [];
@@ -176,6 +208,13 @@ interface CenterCanvasProps {
   onRemoveFocusPin?: (id: string) => void;
   onCaptureTextToFront: (text: string, page: number, rects: NormalizedRect[]) => void;
   onCaptureTextToBack: (text: string, page: number, rects: NormalizedRect[]) => void;
+  onQuickCreateCard?: (payload: {
+    page: number;
+    front: string;
+    back: string;
+    sourceQuote: string;
+    bbox?: NormalizedRect;
+  }) => void;
   onQuickClozeFromSelection: (text: string, page: number, rects: NormalizedRect[]) => void;
   onCreateImageCard: (payload: {
     page: number;
@@ -226,6 +265,20 @@ interface CenterCanvasProps {
   onSwipeEdgeLeft?: () => void;
   onSwipeEdgeRight?: () => void;
   toolbarPluginsSlot?: React.ReactNode;
+  isActivePane?: boolean;
+  onPaneFocus?: () => void;
+  hideToolbar?: boolean;
+  canGoBack?: boolean;
+  canGoForward?: boolean;
+  onGoBack?: () => void;
+  onGoForward?: () => void;
+  canRedoInk?: boolean;
+  onRedoInk?: () => void;
+  pdfToolsOpen?: boolean;
+  onTogglePdfTools?: () => void;
+  rotationVersion?: number;
+  marginNoteVersion?: number;
+  activeFocusLabel?: string | null;
 }
 
 const HIGHLIGHT_FILLS: Record<HighlightColor, string> = {
@@ -277,447 +330,7 @@ interface PendingRegionCapture {
   sourcePinId?: string;
 }
 
-interface TextRunMetric {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  centerY: number;
-}
-
-function buildSvgPathFromPoints(
-  points: InkStrokePoint[],
-  svgWidth = 1000,
-  svgHeight = 1294
-): string {
-  if (points.length === 0) return '';
-  if (points.length === 1) {
-    const x = (points[0].x * svgWidth).toFixed(1);
-    const y = (points[0].y * svgHeight).toFixed(1);
-    return `M ${x} ${y} L ${(points[0].x * svgWidth + 0.5).toFixed(1)} ${y}`;
-  }
-  let d = `M ${(points[0].x * svgWidth).toFixed(1)} ${(points[0].y * svgHeight).toFixed(1)}`;
-  for (let i = 1; i < points.length - 1; i++) {
-    const curr = points[i];
-    const next = points[i + 1];
-    const midX = (((curr.x + next.x) / 2) * svgWidth).toFixed(1);
-    const midY = (((curr.y + next.y) / 2) * svgHeight).toFixed(1);
-    d += ` Q ${(curr.x * svgWidth).toFixed(1)} ${(curr.y * svgHeight).toFixed(1)} ${midX} ${midY}`;
-  }
-  const last = points[points.length - 1];
-  d += ` L ${(last.x * svgWidth).toFixed(1)} ${(last.y * svgHeight).toFixed(1)}`;
-  return d;
-}
-
-function mergeSameLineHighlightRects(raw: NormalizedRect[]): NormalizedRect[] {
-  if (raw.length <= 1) return raw;
-  const sorted = [...raw].sort((a, b) =>
-    Math.abs(a.y - b.y) > Math.max(a.h, b.h) * 0.45 ? a.y - b.y : a.x - b.x
-  );
-  const merged: NormalizedRect[] = [];
-  for (const r of sorted) {
-    const last = merged[merged.length - 1];
-    if (last) {
-      const lastMidY = last.y + last.h / 2;
-      const currMidY = r.y + r.h / 2;
-      const sameLine = Math.abs(lastMidY - currMidY) <= Math.max(last.h, r.h) * 0.55;
-      const horizontalOverlapOrClose = r.x <= last.x + last.w + 0.02;
-      if (sameLine && horizontalOverlapOrClose) {
-        const minX = Math.min(last.x, r.x);
-        const minY = Math.min(last.y, r.y);
-        const maxX = Math.max(last.x + last.w, r.x + r.w);
-        const maxY = Math.max(last.y + last.h, r.y + r.h);
-        last.x = minX;
-        last.y = minY;
-        last.w = maxX - minX;
-        last.h = maxY - minY;
-        continue;
-      }
-    }
-    merged.push({ ...r });
-  }
-  return merged;
-}
-
-interface HighlighterBand {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  rx: number;
-}
-
-/**
- * Converts highlighter points into clean, uniform, rounded-end line bands.
- * Each point carries its own adapted normalized font height in `p` (0.004..0.18),
- * falling back to `fallbackHeightPx` for legacy strokes.
- */
-function buildHighlighterBands(
-  points: InkStrokePoint[],
-  fallbackHeightPx: number,
-  svgWidth: number,
-  svgHeight: number
-): HighlighterBand[] | null {
-  if (points.length === 0) return null;
-
-  const getBandHeightPx = (pt: InkStrokePoint): number => {
-    const h = pt.p >= 0.004 && pt.p <= 0.18 ? pt.p * svgHeight : fallbackHeightPx;
-    return Math.max(8, Math.min(84, h));
-  };
-
-  interface LineGroup {
-    minX: number;
-    maxX: number;
-    centerY: number;
-    heightPx: number;
-    count: number;
-  }
-
-  const groups: LineGroup[] = [];
-  for (const pt of points) {
-    const px = pt.x * svgWidth;
-    const py = pt.y * svgHeight;
-    const hPx = getBandHeightPx(pt);
-    const current = groups[groups.length - 1];
-    if (current && Math.abs(py - current.centerY) <= Math.max(4, current.heightPx * 0.36)) {
-      current.minX = Math.min(current.minX, px);
-      current.maxX = Math.max(current.maxX, px);
-      current.centerY = (current.centerY * current.count + py) / (current.count + 1);
-      current.heightPx = Math.max(current.heightPx, hPx);
-      current.count += 1;
-    } else if (
-      current &&
-      points.length > 3 &&
-      Math.abs(py - current.centerY) > current.heightPx * 0.9 &&
-      Math.abs(px - (current.minX + current.maxX) / 2) > Math.abs(py - current.centerY) * 0.35
-    ) {
-      // Genuine diagonal stroke over non-text (e.g. a diagram) — let caller draw smooth path
-      return null;
-    } else {
-      groups.push({ minX: px, maxX: px, centerY: py, heightPx: hPx, count: 1 });
-    }
-  }
-
-  return groups.map((g) => {
-    const padX = Math.min(5, g.heightPx * 0.16);
-    const rawW = g.maxX - g.minX;
-    const w = Math.max(g.heightPx * 0.5, rawW + padX * 2);
-    const x = rawW < 1 ? g.minX - w / 2 : g.minX - padX;
-    return {
-      x: Math.max(0, x),
-      y: Math.max(0, g.centerY - g.heightPx / 2),
-      w: Math.min(svgWidth - Math.max(0, x), w),
-      h: g.heightPx,
-      rx: Math.min(4, g.heightPx * 0.16),
-    };
-  });
-}
-
-function pointToSegmentDistSq(
-  px: number,
-  py: number,
-  ax: number,
-  ay: number,
-  bx: number,
-  by: number
-): number {
-  const dx = bx - ax;
-  const dy = by - ay;
-  const lenSq = dx * dx + dy * dy;
-  if (lenSq <= 1e-8) {
-    return (px - ax) * (px - ax) + (py - ay) * (py - ay);
-  }
-  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
-  const cx = ax + t * dx;
-  const cy = ay + t * dy;
-  return (px - cx) * (px - cx) + (py - cy) * (py - cy);
-}
-
-function hitTestStroke(stroke: InkStrokeRecord, x: number, y: number, radius = 0.018): boolean {
-  const pts = stroke.points;
-  if (pts.length === 0) return false;
-  const r = stroke.tool === 'highlighter' ? Math.max(radius, 0.022) : radius;
-  const rSq = r * r;
-  if (pts.length === 1) {
-    const dx = pts[0].x - x;
-    const dy = pts[0].y - y;
-    return dx * dx + dy * dy <= rSq;
-  }
-  for (let i = 0; i < pts.length - 1; i++) {
-    if (pointToSegmentDistSq(x, y, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y) <= rSq) {
-      return true;
-    }
-  }
-  return false;
-}
-
-/**
- * LIFO priority render gate (max 2 concurrent page renders) so rapid scrolling
- * across 1,000+ page PDFs prioritizes the newest visible pages and cancels
- * scrolled-past pages before they allocate GPU canvas backing stores.
- */
-const MAX_CONCURRENT_PAGE_RENDERS = 3;
-let activePageRenderCount = 0;
-const pendingRenderWaiters: Array<{ grant: () => void; cancel: () => void }> = [];
-
-function acquireRenderSlot(): { promise: Promise<boolean>; cancel: () => void; release: () => void } {
-  let released = false;
-  let granted = false;
-  let waiter: { grant: () => void; cancel: () => void } | null = null;
-
-  const release = () => {
-    if (released || !granted) return;
-    released = true;
-    activePageRenderCount = Math.max(0, activePageRenderCount - 1);
-    while (activePageRenderCount < MAX_CONCURRENT_PAGE_RENDERS && pendingRenderWaiters.length > 0) {
-      // LIFO: serve the most recently requested (currently visible) page first
-      const next = pendingRenderWaiters.pop();
-      if (next) next.grant();
-    }
-  };
-
-  if (activePageRenderCount < MAX_CONCURRENT_PAGE_RENDERS) {
-    activePageRenderCount += 1;
-    granted = true;
-    return {
-      promise: Promise.resolve(true),
-      cancel: () => {},
-      release,
-    };
-  }
-
-  let resolvePromise!: (ok: boolean) => void;
-  const promise = new Promise<boolean>((resolve) => {
-    resolvePromise = resolve;
-  });
-
-  waiter = {
-    grant: () => {
-      activePageRenderCount += 1;
-      granted = true;
-      resolvePromise(true);
-    },
-    cancel: () => {
-      resolvePromise(false);
-    },
-  };
-  pendingRenderWaiters.push(waiter);
-
-  return {
-    promise,
-    cancel: () => {
-      if (!waiter) return;
-      const idx = pendingRenderWaiters.indexOf(waiter);
-      if (idx >= 0) {
-        pendingRenderWaiters.splice(idx, 1);
-        waiter.cancel();
-      }
-      waiter = null;
-    },
-    release,
-  };
-}
-
-interface TextCaretPoint {
-  node: Text;
-  offset: number;
-}
-
-type CaretDocument = Document & {
-  caretPositionFromPoint?: (
-    x: number,
-    y: number
-  ) => { offsetNode: Node; offset: number } | null;
-  caretRangeFromPoint?: (x: number, y: number) => Range | null;
-};
-
-function compareTextCarets(a: TextCaretPoint, b: TextCaretPoint): number {
-  if (a.node === b.node) return a.offset - b.offset;
-  const pos = a.node.compareDocumentPosition(b.node);
-  if (pos & Node.DOCUMENT_POSITION_FOLLOWING) return -1;
-  if (pos & Node.DOCUMENT_POSITION_PRECEDING) return 1;
-  return 0;
-}
-
-function getOffsetInTextNode(textNode: Text, clientX: number): number {
-  const len = textNode.textContent?.length ?? 0;
-  if (len <= 0) return 0;
-  const range = document.createRange();
-  let lo = 0;
-  let hi = len;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    range.setStart(textNode, mid);
-    range.setEnd(textNode, Math.min(len, mid + 1));
-    const rect = range.getBoundingClientRect();
-    if (rect.width === 0 && rect.height === 0) {
-      lo = mid + 1;
-      continue;
-    }
-    if (clientX < rect.left + rect.width * 0.5) {
-      hi = mid;
-    } else {
-      lo = mid + 1;
-    }
-  }
-  return Math.max(0, Math.min(len, lo));
-}
-
-function resolveTextCaret(
-  clientX: number,
-  clientY: number,
-  textLayer: HTMLDivElement | null
-): TextCaretPoint | null {
-  if (!textLayer) return null;
-  const doc = document as CaretDocument;
-
-  if (typeof doc.caretPositionFromPoint === 'function') {
-    const pos = doc.caretPositionFromPoint(clientX, clientY);
-    if (pos && textLayer.contains(pos.offsetNode)) {
-      if (pos.offsetNode.nodeType === Node.TEXT_NODE) {
-        return { node: pos.offsetNode as Text, offset: pos.offset };
-      }
-      if (pos.offsetNode.firstChild?.nodeType === Node.TEXT_NODE) {
-        const tn = pos.offsetNode.firstChild as Text;
-        return { node: tn, offset: getOffsetInTextNode(tn, clientX) };
-      }
-    }
-  } else if (typeof doc.caretRangeFromPoint === 'function') {
-    const r = doc.caretRangeFromPoint(clientX, clientY);
-    if (r && textLayer.contains(r.startContainer)) {
-      if (r.startContainer.nodeType === Node.TEXT_NODE) {
-        return { node: r.startContainer as Text, offset: r.startOffset };
-      }
-      if (r.startContainer.firstChild?.nodeType === Node.TEXT_NODE) {
-        const tn = r.startContainer.firstChild as Text;
-        return { node: tn, offset: getOffsetInTextNode(tn, clientX) };
-      }
-    }
-  }
-
-  // Fallback for Safari/WebKit gaps between PDF.js text spans or slight drag drift into margins
-  const spans = textLayer.children;
-  let bestSpan: HTMLElement | null = null;
-  let bestScore = Infinity;
-
-  for (let i = 0; i < spans.length; i++) {
-    const el = spans[i] as HTMLElement;
-    const fc = el.firstChild;
-    if (!fc || fc.nodeType !== Node.TEXT_NODE || !fc.textContent) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) continue;
-
-    if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
-      bestSpan = el;
-      break;
-    }
-
-    const dy =
-      clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0;
-    if (dy > 24) continue;
-    const dx =
-      clientX < r.left ? r.left - clientX : clientX > r.right ? clientX - r.right : 0;
-    if (dx > 56 && dy > 6) continue;
-    // Strongly prioritize vertical proximity so drags track the intended line accurately
-    const score = dy * 4 + dx;
-    if (score < bestScore) {
-      bestScore = score;
-      bestSpan = el;
-    }
-  }
-
-  if (!bestSpan?.firstChild || bestSpan.firstChild.nodeType !== Node.TEXT_NODE) {
-    return null;
-  }
-  const tn = bestSpan.firstChild as Text;
-  return { node: tn, offset: getOffsetInTextNode(tn, clientX) };
-}
-
-/**
- * Strict hit-test to distinguish directly pressing on PDF text glyphs
- * vs pressing on empty space, diagrams, charts, or margins.
- */
-function resolveDirectTextCaret(
-  clientX: number,
-  clientY: number,
-  textLayer: HTMLDivElement | null
-): TextCaretPoint | null {
-  if (!textLayer) return null;
-  const spans = textLayer.children;
-  const padX = 4;
-  const padY = 3;
-  for (let i = 0; i < spans.length; i++) {
-    const el = spans[i] as HTMLElement;
-    const fc = el.firstChild;
-    if (!fc || fc.nodeType !== Node.TEXT_NODE || !fc.textContent?.trim()) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) continue;
-    if (
-      clientX >= r.left - padX &&
-      clientX <= r.right + padX &&
-      clientY >= r.top - padY &&
-      clientY <= r.bottom + padY
-    ) {
-      const tn = fc as Text;
-      return { node: tn, offset: getOffsetInTextNode(tn, clientX) };
-    }
-  }
-  return null;
-}
-
-function buildWordRangeAtCaret(caret: TextCaretPoint): Range | null {
-  const text = caret.node.textContent ?? '';
-  if (!text) return null;
-  const wordChar = /[\p{L}\p{N}_'-]/u;
-  const len = text.length;
-  let start = Math.max(0, Math.min(len, caret.offset));
-  let end = start;
-  if (start > 0 && (start >= len || !wordChar.test(text[start])) && wordChar.test(text[start - 1])) {
-    start -= 1;
-    end = start;
-  }
-  if (!wordChar.test(text[start] ?? '')) {
-    return null;
-  }
-  while (start > 0 && wordChar.test(text[start - 1])) start -= 1;
-  while (end < len && wordChar.test(text[end])) end += 1;
-  if (end <= start) return null;
-  const range = document.createRange();
-  range.setStart(caret.node, start);
-  range.setEnd(caret.node, end);
-  return range;
-}
-
-function buildLineRangeAtCaret(caret: TextCaretPoint, textLayer: HTMLDivElement | null): Range | null {
-  if (!textLayer) return null;
-  const anchorEl = caret.node.parentElement;
-  if (!anchorEl) return null;
-  const anchorRect = anchorEl.getBoundingClientRect();
-  const midY = anchorRect.top + anchorRect.height * 0.5;
-  const tol = Math.max(6, anchorRect.height * 0.6);
-
-  const lineSpans: Array<{ node: Text; left: number }> = [];
-  const spans = textLayer.children;
-  for (let i = 0; i < spans.length; i++) {
-    const el = spans[i] as HTMLElement;
-    const fc = el.firstChild;
-    if (!fc || fc.nodeType !== Node.TEXT_NODE || !fc.textContent) continue;
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) continue;
-    const sMid = r.top + r.height * 0.5;
-    if (Math.abs(sMid - midY) <= tol) {
-      lineSpans.push({ node: fc as Text, left: r.left });
-    }
-  }
-  if (lineSpans.length === 0) return null;
-  lineSpans.sort((a, b) => a.left - b.left);
-  const first = lineSpans[0].node;
-  const last = lineSpans[lineSpans.length - 1].node;
-  const range = document.createRange();
-  range.setStart(first, 0);
-  range.setEnd(last, last.textContent?.length ?? 0);
-  return range;
-}
+// Geometry, ink, text-caret, and render-slot helpers live in ./reader/readerHelpers.ts and ../utils/pdfLayout.ts
 
 interface PdfPageCanvasProps {
   pdfProxy: PDFDocumentProxy;
@@ -1251,8 +864,8 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       const startNormY = Math.max(0, Math.min(1, (clientY - box.top) / box.height));
       const directCaret = resolveDirectTextCaret(clientX, clientY, textLayerRef.current);
 
-      // Mouse double-click selects the word; triple-click selects the full line cleanly
-      if (pointerType === 'mouse' && directCaret && clickDetail >= 2) {
+      // Mouse double-click or stylus double-tap selects the word; triple-click selects the full line cleanly
+      if ((pointerType === 'mouse' || pointerType === 'pen') && directCaret && clickDetail >= 2) {
         const range =
           clickDetail >= 3
             ? buildLineRangeAtCaret(directCaret, textLayerRef.current)
@@ -1619,7 +1232,11 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       activePointerIdRef.current = null;
 
       if (inkTool !== 'eraser' && livePointsRef.current.length > 0) {
-        const pts = livePointsRef.current;
+        const rawPts = livePointsRef.current;
+        const pts =
+          e.shiftKey && inkTool === 'pen' && rawPts.length >= 6
+            ? trySnapStrokeToShape(rawPts)?.points ?? rawPts
+            : rawPts;
         const avgPressure =
           pts.reduce((sum, pt) => sum + pt.p, 0) / Math.max(1, pts.length);
         const savedWidth =
@@ -1661,6 +1278,8 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
     const liveWidth =
       inkTool === 'highlighter' ? writingConfig.highlighterWidth : writingConfig.penWidth;
 
+    const pageRotationDeg = getPageRotation(docId, pageNumber);
+
     return (
       <div
         data-page-number={pageNumber}
@@ -1685,6 +1304,8 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
               left: `-${cropLeftPx}px`,
               top: `-${cropTopPx}px`,
               isolation: 'isolate',
+              transform: pageRotationDeg ? `rotate(${pageRotationDeg}deg)` : undefined,
+              transformOrigin: 'center center',
             }}
             className={`relative ${!writingMode && dragMode === 'none' ? 'cursor-crosshair' : ''}`}
           >
@@ -2395,84 +2016,7 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
   }
 );
 
-function rectsOverlap(a: NormalizedRect, b: NormalizedRect): boolean {
-  return a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y;
-}
-
-function detectAutoCropMargins(doc: LexiconDocument): {
-  top: number;
-  bottom: number;
-  left: number;
-  right: number;
-} {
-  const topCandidates: number[] = [];
-  const bottomCandidates: number[] = [];
-  const leftCandidates: number[] = [];
-  const rightCandidates: number[] = [];
-
-  for (const page of doc.pages) {
-    if (page.paragraphs.length === 0) continue;
-    const sorted = [...page.paragraphs].sort((a, b) => a.bbox.y - b.bbox.y);
-    const first = sorted[0];
-    const last = sorted[sorted.length - 1];
-
-    const isHeaderLike =
-      first &&
-      first.bbox.y < 0.13 &&
-      first.text.length < 90 &&
-      sorted.length > 1 &&
-      sorted[1].bbox.y > first.bbox.y + first.bbox.h + 0.015;
-
-    if (isHeaderLike) {
-      topCandidates.push(Math.max(0.04, sorted[1].bbox.y - 0.015));
-    } else if (first) {
-      topCandidates.push(Math.max(0.03, first.bbox.y - 0.015));
-    }
-
-    const lastBottom = last ? last.bbox.y + last.bbox.h : 0.92;
-    const isFooterLike =
-      last &&
-      last.bbox.y > 0.84 &&
-      last.text.length < 80 &&
-      sorted.length > 1;
-
-    if (isFooterLike) {
-      const prev = sorted[sorted.length - 2];
-      const prevBottom = prev.bbox.y + prev.bbox.h;
-      bottomCandidates.push(Math.max(0.04, 1 - prevBottom - 0.015));
-    } else {
-      bottomCandidates.push(Math.max(0.03, 1 - lastBottom - 0.015));
-    }
-
-    let minLeft = 1;
-    let maxRight = 0;
-    for (const para of page.paragraphs) {
-      if (para.text.trim().length < 8) continue;
-      if (para.bbox.x < minLeft) minLeft = para.bbox.x;
-      const rightEdge = para.bbox.x + para.bbox.w;
-      if (rightEdge > maxRight) maxRight = rightEdge;
-    }
-    if (minLeft < 0.4 && maxRight > 0.55) {
-      leftCandidates.push(Math.max(0, minLeft - 0.018));
-      rightCandidates.push(Math.max(0, 1 - maxRight - 0.018));
-    }
-  }
-
-  const median = (arr: number[], fallback: number) => {
-    if (arr.length === 0) return fallback;
-    const s = [...arr].sort((a, b) => a - b);
-    return s[Math.floor(s.length / 2)];
-  };
-
-  const clampV = (v: number) => Math.round(Math.max(0.04, Math.min(0.24, v)) * 100) / 100;
-  const clampH = (v: number) => Math.round(Math.max(0, Math.min(0.22, v)) * 100) / 100;
-  return {
-    top: clampV(median(topCandidates, 0.08)),
-    bottom: clampV(median(bottomCandidates, 0.08)),
-    left: clampH(median(leftCandidates, 0)),
-    right: clampH(median(rightCandidates, 0)),
-  };
-}
+// rectsOverlap & detectAutoCropMargins live in ./reader/readerHelpers.ts
 
 export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   doc,
@@ -2513,6 +2057,17 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   onOpenLibrary,
   onOpenSearch,
   toolbarPluginsSlot,
+  canGoBack = false,
+  canGoForward = false,
+  onGoBack,
+  onGoForward,
+  canRedoInk = false,
+  onRedoInk,
+  pdfToolsOpen = false,
+  onTogglePdfTools,
+  rotationVersion = 0,
+  marginNoteVersion = 0,
+  activeFocusLabel = null,
   onCreateHighlight,
   onUpdateHighlightNote,
   onToggleHighlightTag,
@@ -2522,6 +2077,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   onRemoveFocusPin,
   onCaptureTextToFront,
   onCaptureTextToBack,
+  onQuickCreateCard,
   onQuickClozeFromSelection,
   onCreateImageCard,
   onAttachSnipToDraft,
@@ -2534,7 +2090,11 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   onSelectionAiMakeCard,
   onSwipeEdgeLeft,
   onSwipeEdgeRight,
+  isActivePane = true,
+  onPaneFocus,
+  hideToolbar = false,
 }) => {
+  const sharedTools = useSharedReaderTools();
   const readerMainRef = useRef<HTMLElement>(null);
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [pdfProxy, setPdfProxy] = useState<PDFDocumentProxy | null>(null);
@@ -2572,11 +2132,17 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     }
   };
 
-  const [cropPanelOpen, setCropPanelOpen] = useState(false);
+  const [localCropPanelOpen, setLocalCropPanelOpen] = useState(false);
+  const cropPanelOpen = sharedTools ? sharedTools.cropPanelOpen : localCropPanelOpen;
+  const setCropPanelOpen = sharedTools ? sharedTools.setCropPanelOpen : setLocalCropPanelOpen;
 
-  // Writing / Stylus Annotation Mode state
-  const [writingMode, setWritingMode] = useState(false);
-  const [inkTool, setInkTool] = useState<InkTool>('pen');
+  // Writing / Stylus Annotation Mode state (shared across both panes in split view)
+  const [localWritingMode, setLocalWritingMode] = useState(false);
+  const writingMode = sharedTools ? sharedTools.writingMode : localWritingMode;
+  const setWritingMode = sharedTools ? sharedTools.setWritingMode : setLocalWritingMode;
+  const [localInkTool, setLocalInkTool] = useState<InkTool>('pen');
+  const inkTool = sharedTools ? sharedTools.inkTool : localInkTool;
+  const setInkTool = sharedTools ? sharedTools.setInkTool : setLocalInkTool;
   const [isAdjustingPenSize, setIsAdjustingPenSize] = useState(false);
 
   useEffect(() => {
@@ -2604,6 +2170,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   const [selectionAiCopied, setSelectionAiCopied] = useState(false);
   const [selectionNoteOpen, setSelectionNoteOpen] = useState(false);
   const [selectionNoteText, setSelectionNoteText] = useState('');
+  const [selectionLookupOpen, setSelectionLookupOpen] = useState(false);
+  const [selectionLookup, setSelectionLookup] = useState<MedicalLookupResult | null>(null);
 
   // Clear floating selection bar cleanly when zoom, crop, or AI visibility changes
   useEffect(() => {
@@ -2611,6 +2179,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     setSelectionAiOpen(false);
     setSelectionAiResponse(null);
     setSelectionAiStatus(null);
+    setSelectionLookupOpen(false);
+    setSelectionLookup(null);
   }, [zoom, fitToWidth, pageCrop.enabled, pageCrop.top, pageCrop.bottom, pageCrop.left, pageCrop.right]);
 
   useEffect(() => {
@@ -2621,8 +2191,12 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     }
   }, [aiEnabled]);
 
-  const [dragMode, setDragMode] = useState<DragToolMode>('none');
-  const [preferredSnipMode, setPreferredSnipMode] = useState<'image' | 'occlusion' | 'excerpt'>('image');
+  const [localDragMode, setLocalDragMode] = useState<DragToolMode>('none');
+  const dragMode = sharedTools ? sharedTools.dragMode : localDragMode;
+  const setDragMode = sharedTools ? sharedTools.setDragMode : setLocalDragMode;
+  const [localPreferredSnipMode, setLocalPreferredSnipMode] = useState<'image' | 'occlusion' | 'excerpt'>('image');
+  const preferredSnipMode = sharedTools ? sharedTools.preferredSnipMode : localPreferredSnipMode;
+  const setPreferredSnipMode = sharedTools ? sharedTools.setPreferredSnipMode : setLocalPreferredSnipMode;
   const [pendingRegion, setPendingRegion] = useState<PendingRegionCapture | null>(null);
   const [occMaskDrag, setOccMaskDrag] = useState<NormalizedRect | null>(null);
   const [occPreviewPeek, setOccPreviewPeek] = useState(false);
@@ -2744,7 +2318,9 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   const [dialOpenNonce, setDialOpenNonce] = useState(0);
   const lastShortcutNonceRef = useRef<number | null>(null);
 
-  const [userChoseSelect, setUserChoseSelect] = useState(false);
+  const [localUserChoseSelect, setLocalUserChoseSelect] = useState(false);
+  const userChoseSelect = sharedTools ? sharedTools.userChoseSelect : localUserChoseSelect;
+  const setUserChoseSelect = sharedTools ? sharedTools.setUserChoseSelect : setLocalUserChoseSelect;
   const stylusDefaultMode = writingConfig.stylusDefaultMode ?? 'annotate';
   const prevStylusDefaultRef = useRef(stylusDefaultMode);
 
@@ -2752,6 +2328,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   useEffect(() => {
     if (prevStylusDefaultRef.current !== stylusDefaultMode) {
       prevStylusDefaultRef.current = stylusDefaultMode;
+      if (hideToolbar) return;
       setUserChoseSelect(false);
       if (stylusDefaultMode === 'select' && writingMode) {
         setWritingMode(false);
@@ -2760,7 +2337,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
         }
       }
     }
-  }, [stylusDefaultMode, writingMode, captureMode, onSelectCaptureMode]);
+  }, [stylusDefaultMode, hideToolbar, writingMode, captureMode, onSelectCaptureMode, setUserChoseSelect, setWritingMode]);
 
   const stylusAutoAnnotate = stylusDefaultMode === 'annotate' && !userChoseSelect;
 
@@ -2769,12 +2346,18 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     if (captureMode !== 'annotate') {
       lastCaptureNonAnnotateRef.current = captureMode;
     }
+    if (hideToolbar) {
+      prevCaptureModeRef.current = captureMode;
+      return;
+    }
     if (prevCaptureModeRef.current !== captureMode) {
       prevCaptureModeRef.current = captureMode;
       if (captureMode === 'annotate') {
         setUserChoseSelect(false);
         setDragMode('none');
         setSelectionState(null);
+        setSelectionLookup(null);
+        setSelectionLookupOpen(false);
         setWritingMode(true);
       } else {
         // Explicit switch to a capture/selection mode pauses auto-annotate until re-enabled
@@ -2787,14 +2370,17 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [captureMode]);
 
-  // Honor customizable PC keyboard shortcuts dispatched from App.tsx
+  // Honor customizable PC keyboard shortcuts dispatched from App.tsx (focused pane only)
   useEffect(() => {
     if (!shortcutSignal || shortcutSignal.nonce === lastShortcutNonceRef.current) return;
     lastShortcutNonceRef.current = shortcutSignal.nonce;
+    if (!isActivePane) return;
     if (shortcutSignal.action === 'toggle-annotate') {
       const next = !writingMode;
       setDragMode('none');
       setSelectionState(null);
+      setSelectionLookup(null);
+      setSelectionLookupOpen(false);
       setWritingMode(next);
       setUserChoseSelect(!next);
       if (next && captureMode !== 'annotate') {
@@ -2807,10 +2393,11 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     } else if (shortcutSignal.action === 'toggle-dial') {
       setDialOpenNonce((n) => n + 1);
     }
-  }, [shortcutSignal, writingMode, captureMode, onSelectCaptureMode]);
+  }, [shortcutSignal, isActivePane, writingMode, captureMode, onSelectCaptureMode]);
 
-  // Honor external snip/tool activation requests from the Flashcards Create studio
+  // Honor external snip/tool activation requests from the Flashcards Create studio (focused pane only)
   useEffect(() => {
+    if (!isActivePane) return;
     if (requestedDragTool && requestedDragTool !== 'none') {
       setUserChoseSelect(true);
       setWritingMode(false);
@@ -2819,9 +2406,11 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
         setPreferredSnipMode(requestedSnipMode);
       }
       setSelectionState(null);
+      setSelectionLookup(null);
+      setSelectionLookupOpen(false);
       onClearRequestedDragTool?.();
     }
-  }, [requestedDragTool, requestedSnipMode, onClearRequestedDragTool]);
+  }, [isActivePane, requestedDragTool, requestedSnipMode, onClearRequestedDragTool]);
 
   // Automatic stylus detection: only activates when Default Stylus Behavior is 'annotate'
   // and the user hasn't explicitly switched to a Selection/Capture mode.
@@ -2847,6 +2436,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     let taskRef: ReturnType<typeof pdfjsLib.getDocument> | null = null;
     setPdfProxy(null);
     setSelectionState(null);
+    setSelectionLookup(null);
+    setSelectionLookupOpen(false);
     setPendingRegion(null);
 
     if (!doc) return;
@@ -2888,7 +2479,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     const el = scrollContainerRef.current;
     if (!el) return;
     const update = () => {
-      const nextWidth = Math.max(280, Math.floor(el.clientWidth - 28));
+      const nextWidth = Math.max(280, Math.floor(el.clientWidth));
       setContainerWidth((prev) => (Math.abs(nextWidth - prev) < 4 ? prev : nextWidth));
     };
     update();
@@ -2897,63 +2488,34 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     return () => ro.disconnect();
   }, []);
 
+  const docPages = doc?.pages;
+
+  // Shared layout engine matching Split View padding, tighter fit-to-width vertical spacing, and crop math
+  const {
+    metrics: pageMetrics,
+    totalHeight: layoutTotalHeight,
+    needsHorizontalScroll,
+    seamlessActive,
+  } = useMemo(() => {
+    const aspects = docPages ? docPages.map((p) => p.height / (p.width || 612)) : [];
+    return computePdfPageLayout({
+      pageAspects: aspects,
+      containerWidth,
+      zoom,
+      fitToWidth,
+      readerMode,
+      pageCrop,
+      maxManualBaseWidth: 820,
+      minWidth: 280,
+      normalSidePad: 28,
+      fitSidePad: 8,
+    });
+  }, [docPages, containerWidth, zoom, fitToWidth, readerMode, pageCrop]);
+
   const activeCropTop = pageCrop.enabled ? Math.max(0, Math.min(0.3, pageCrop.top ?? 0)) : 0;
   const activeCropBottom = pageCrop.enabled ? Math.max(0, Math.min(0.3, pageCrop.bottom ?? 0)) : 0;
   const activeCropLeft = pageCrop.enabled ? Math.max(0, Math.min(0.3, pageCrop.left ?? 0)) : 0;
   const activeCropRight = pageCrop.enabled ? Math.max(0, Math.min(0.3, pageCrop.right ?? 0)) : 0;
-  const seamlessActive = pageCrop.enabled && pageCrop.seamless && readerMode === 'continuous';
-  const docPages = doc?.pages;
-
-  // Precompute exact integer page layout metrics (depend on doc?.pages, not doc, so background
-  // concept/count updates never churn layout or scroll position)
-  const pageMetrics = useMemo(() => {
-    if (!docPages || docPages.length === 0) return [];
-    const targetWidth = Math.floor(
-      fitToWidth
-        ? Math.max(280, containerWidth)
-        : Math.max(280, Math.min(820, containerWidth) * zoom)
-    );
-    const visibleWidthFraction = Math.max(0.4, 1 - activeCropLeft - activeCropRight);
-    const fullWidth = Math.floor(targetWidth / visibleWidthFraction);
-    const cropLeftPx = Math.floor(fullWidth * activeCropLeft);
-    const gap = seamlessActive ? 0 : 16;
-    let offsetY = 12;
-    return docPages.map((p) => {
-      const aspect = p.height / (p.width || 612);
-      const fullHeight = Math.floor(fullWidth * aspect);
-      const cropTopPx = Math.floor(fullHeight * activeCropTop);
-      const visibleHeight = Math.floor(
-        Math.max(80, fullHeight * Math.max(0.35, 1 - activeCropTop - activeCropBottom))
-      );
-      const metric = {
-        page: p.page,
-        width: targetWidth,
-        fullWidth,
-        fullHeight,
-        visibleHeight,
-        cropLeftPx,
-        cropTopPx,
-        top: offsetY,
-        bottom: offsetY + visibleHeight,
-      };
-      offsetY += visibleHeight + gap;
-      return metric;
-    });
-  }, [
-    docPages,
-    containerWidth,
-    zoom,
-    fitToWidth,
-    activeCropTop,
-    activeCropBottom,
-    activeCropLeft,
-    activeCropRight,
-    seamlessActive,
-  ]);
-
-  // Keep horizontal scroll strictly locked to 0 whenever the PDF fits inside the viewport width
-  const needsHorizontalScroll =
-    !fitToWidth && pageMetrics.length > 0 && pageMetrics[0].width > containerWidth + 8;
 
   useEffect(() => {
     const el = scrollContainerRef.current;
@@ -3281,6 +2843,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
         setSelectionAiOpen(false);
         setSelectionAiResponse(null);
         setSelectionAiStatus(null);
+        setSelectionLookup(null);
+        setSelectionLookupOpen(false);
         return;
       }
 
@@ -3288,6 +2852,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       if (text.length < 2) {
         setSelectionState(null);
         setSelectionAiOpen(false);
+        setSelectionLookup(null);
+        setSelectionLookupOpen(false);
         return;
       }
 
@@ -3301,6 +2867,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       if (!surfaceEl) {
         setSelectionState(null);
         setSelectionAiOpen(false);
+        setSelectionLookup(null);
+        setSelectionLookupOpen(false);
         return;
       }
 
@@ -3314,6 +2882,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       if (clientRects.length === 0) {
         setSelectionState(null);
         setSelectionAiOpen(false);
+        setSelectionLookup(null);
+        setSelectionLookupOpen(false);
         return;
       }
 
@@ -3326,30 +2896,37 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       const rects = mergeSameLineHighlightRects(rawRects);
 
       const unionRect = range.getBoundingClientRect();
-      const scrollBox = scrollContainerRef.current?.getBoundingClientRect();
-      if (!scrollBox) return;
+      const scrollEl = scrollContainerRef.current;
+      const scrollBox = scrollEl?.getBoundingClientRect();
+      if (!scrollEl || !scrollBox) return;
 
-      // Position the tag & AI pill tightly right next to the selection (clamped inside reader width)
+      // Capture scrollTop once so the floating popover stays anchored to the selected text while scrolling
       const pillWidth = 324;
       const rightSpace = scrollBox.right - unionRect.right;
+      const relTop = unionRect.top - scrollBox.top;
+      const relBottom = unionRect.bottom - scrollBox.top;
       let pillX: number;
       let pillY: number;
       if (rightSpace >= pillWidth + 16) {
         pillX = unionRect.right - scrollBox.left + 8;
-        pillY = Math.max(8, unionRect.top - scrollBox.top - 4);
+        pillY = Math.max(8, relTop + scrollEl.scrollTop - 4);
       } else {
         pillX = Math.max(
           10,
           Math.min(scrollBox.width - pillWidth - 10, unionRect.left - scrollBox.left)
         );
         pillY =
-          unionRect.top - scrollBox.top > 84
-            ? unionRect.top - scrollBox.top - 74
-            : unionRect.bottom - scrollBox.top + 8;
+          relTop > 84
+            ? relTop + scrollEl.scrollTop - 74
+            : relBottom + scrollEl.scrollTop + 8;
       }
 
       // Clear native browser selection so OS callouts / Edge mini-menus / iOS handles never interfere
       window.getSelection()?.removeAllRanges();
+
+      // Synchronous zero-network local medical dictionary lookup
+      const lookup = lookupMedicalTerm(text);
+      const wordCount = text.split(/\s+/).length;
 
       setSelectionState({ text, page: pageNum, rects, x: pillX, y: pillY });
       setSelectionNoteOpen(false);
@@ -3358,6 +2935,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       setSelectionAiResponse(null);
       setSelectionAiStatus(null);
       setSelectionAiPrompt('');
+      setSelectionLookup(lookup);
+      setSelectionLookupOpen(Boolean(lookup && wordCount <= 4));
     },
     []
   );
@@ -3378,7 +2957,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
 
   // Support Ctrl/Cmd+C and Escape while our custom in-app PDF selection is active
   useEffect(() => {
-    if (!selectionState) return;
+    if (!selectionState || !isActivePane) return;
     const handleCopy = (e: ClipboardEvent) => {
       const target = document.activeElement as HTMLElement | null;
       if (
@@ -3396,6 +2975,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       if (e.key === 'Escape') {
         setSelectionState(null);
         setSelectionAiOpen(false);
+        setSelectionLookup(null);
+        setSelectionLookupOpen(false);
       }
     };
     document.addEventListener('copy', handleCopy);
@@ -3404,16 +2985,12 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       document.removeEventListener('copy', handleCopy);
       window.removeEventListener('keydown', handleKeyDown);
     };
-  }, [selectionState]);
+  }, [selectionState, isActivePane]);
 
   // Handle native text selection (keyboard / fallback) -> snapshot into custom selection overlay & clear browser UI
   const handleMouseUpOrKeyUp = useCallback(
     (e?: React.SyntheticEvent) => {
       if (dragMode !== 'none' || writingMode) return;
-      if (e?.type === 'mouseup') {
-        if (lastPointerTypeRef.current === 'touch') return;
-        if (Date.now() - lastCustomSelectionAtRef.current < 220) return;
-      }
       const targetEl = e?.target as HTMLElement | null;
       if (
         targetEl?.closest('[data-ui-id="selection-context-pill"]') ||
@@ -3423,11 +3000,29 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       }
 
       const sel = window.getSelection();
-      if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
+      const hasNativeSelection = Boolean(sel && !sel.isCollapsed && sel.rangeCount > 0);
+
+      // Never wipe an active custom selection/dictionary popover on bare keyup events
+      // (only promote a genuine non-collapsed keyboard selection inside a PDF page).
+      if (e?.type === 'keyup') {
+        if (!hasNativeSelection) return;
+        applySelectionFromRange(sel!.getRangeAt(0));
+        return;
+      }
+
+      if (e?.type === 'mouseup') {
+        if (lastPointerTypeRef.current === 'touch') return;
+        if (Date.now() - lastCustomSelectionAtRef.current < 600) return;
+        // Custom pointerup on [data-page-surface] already handles selection & empty-space dismissal;
+        // ignoring collapsed mouseup here prevents wiping double-click/drag selections after native clear.
+        if (!hasNativeSelection && targetEl?.closest('[data-page-surface]')) return;
+      }
+
+      if (!hasNativeSelection) {
         applySelectionFromRange(null);
         return;
       }
-      applySelectionFromRange(sel.getRangeAt(0));
+      applySelectionFromRange(sel!.getRangeAt(0));
     },
     [dragMode, writingMode, applySelectionFromRange]
   );
@@ -3852,6 +3447,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
     setSelectionAiResponse(null);
     setSelectionAiStatus(null);
     setSelectionAiPrompt('');
+    setSelectionLookup(null);
+    setSelectionLookupOpen(false);
   };
 
   const runSelectionAiAction = async (
@@ -3926,12 +3523,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   );
   const inlinePenDotPx = Math.max(2.5, Math.min(14, livePenStrokePx));
 
-  return (
-    <main
-      ref={readerMainRef}
-      data-ui-id="pane-center-reader"
-      className="flex-1 min-w-[260px] h-full flex flex-col bg-metro-bg relative overflow-hidden overscroll-none"
-    >
+  const toolbarContent = hideToolbar ? null : (
+    <>
       {/* Streamlined Icon-Only Reader Toolbar (hidden when all tabs are closed) */}
       {doc && (
       <div
@@ -3944,6 +3537,31 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
         }
       >
         <div className="flex items-center gap-1.5 shrink-0">
+          {(onGoBack || onGoForward) && (
+            <div className="h-7 hidden sm:flex items-center border border-metro-border bg-metro-bg rounded-[2px] shrink-0">
+              <button
+                type="button"
+                disabled={!canGoBack}
+                onClick={onGoBack}
+                title="Jump back"
+                aria-label="Jump back"
+                className="h-full w-6 flex items-center justify-center text-metro-ink hover:bg-metro-surface-alt disabled:opacity-30 cursor-pointer"
+              >
+                <ArrowLeft className="w-3 h-3" />
+              </button>
+              <button
+                type="button"
+                disabled={!canGoForward}
+                onClick={onGoForward}
+                title="Jump forward"
+                aria-label="Jump forward"
+                className="h-full w-6 flex items-center justify-center border-l border-metro-border text-metro-ink hover:bg-metro-surface-alt disabled:opacity-30 cursor-pointer"
+              >
+                <ArrowRight className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+
           {/* Single Unbroken Study Page Indicator Box (no nav buttons or internal breaks) */}
           <form
             data-ui-id="pdf-page-jump"
@@ -4050,6 +3668,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                 );
                 setDragMode((m) => (m === 'snip-card' ? 'none' : 'snip-card'));
                 setSelectionState(null);
+                setSelectionLookup(null);
+                setSelectionLookupOpen(false);
               }}
               aria-pressed={dragMode === 'snip-card'}
               title={
@@ -4073,6 +3693,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                 setWritingMode(false);
                 setDragMode((m) => (m === 'ocr' ? 'none' : 'ocr'));
                 setSelectionState(null);
+                setSelectionLookup(null);
+                setSelectionLookupOpen(false);
               }}
               aria-pressed={dragMode === 'ocr'}
               title={
@@ -4107,6 +3729,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                 const next = !writingMode;
                 setDragMode('none');
                 setSelectionState(null);
+                setSelectionLookup(null);
+                setSelectionLookupOpen(false);
                 setWritingMode(next);
                 setUserChoseSelect(!next);
                 if (next && captureMode !== 'annotate') {
@@ -4279,6 +3903,19 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                 >
                   <Undo2 className="w-3.5 h-3.5" />
                 </button>
+                {onRedoInk && (
+                  <button
+                    type="button"
+                    tabIndex={writingMode ? 0 : -1}
+                    onClick={onRedoInk}
+                    disabled={!canRedoInk}
+                    title="Redo stroke"
+                    aria-label="Redo ink stroke"
+                    className="h-full w-7 flex items-center justify-center border-l border-metro-border text-metro-ink hover:bg-metro-surface-alt disabled:opacity-35 cursor-pointer"
+                  >
+                    <Redo2 className="w-3.5 h-3.5" />
+                  </button>
+                )}
                 <button
                   type="button"
                   tabIndex={writingMode ? 0 : -1}
@@ -4310,7 +3947,45 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
             </span>
           )}
 
+          {activeFocusLabel && (
+            <span
+              title={`Active pane: ${activeFocusLabel}`}
+              className="hidden md:inline-flex items-center px-1.5 h-6 text-[9.5px] font-mono uppercase tracking-wider border border-metro-border bg-metro-bg text-metro-muted rounded-[2px] max-w-[90px] truncate"
+            >
+              {activeFocusLabel}
+            </span>
+          )}
+
           {toolbarPluginsSlot}
+
+          {onTogglePdfTools && (() => {
+            const hasNote =
+              doc &&
+              marginNoteVersion >= 0 &&
+              getMarginNotesForDoc(doc.id).some((n) => n.page === currentPage);
+            const hasRot =
+              doc && rotationVersion >= 0 && getPageRotation(doc.id, currentPage) !== 0;
+            return (
+              <button
+                type="button"
+                data-ui-id="btn-pdf-tools"
+                onClick={onTogglePdfTools}
+                aria-pressed={pdfToolsOpen}
+                title="PDF Tools (Export annotated PDF, rotate, margin notes, extract/merge, zen mode)"
+                aria-label="PDF Tools"
+                className={`relative h-7 w-7 flex items-center justify-center border rounded-[2px] shrink-0 cursor-pointer focus-visible:outline-2 focus-visible:outline-metro-accent ${
+                  pdfToolsOpen
+                    ? 'border-metro-accent bg-metro-accent text-metro-accent-ink'
+                    : 'border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink hover:bg-metro-surface-alt'
+                }`}
+              >
+                <Wrench className="w-3.5 h-3.5" />
+                {(hasNote || hasRot) && !pdfToolsOpen && (
+                  <span className="absolute top-0.5 right-0.5 w-1.5 h-1.5 rounded-full bg-metro-accent" />
+                )}
+              </button>
+            );
+          })()}
 
           <button
             type="button"
@@ -4561,6 +4236,20 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
           </div>
         </div>
       )}
+    </>
+  );
+
+  return (
+    <main
+      ref={readerMainRef}
+      data-ui-id="pane-center-reader"
+      onPointerDownCapture={onPaneFocus}
+      className="flex-1 min-w-0 h-full flex flex-col bg-metro-bg relative overflow-hidden overscroll-none"
+    >
+      {!hideToolbar &&
+        (sharedTools?.toolbarPortalEl
+          ? createPortal(toolbarContent, sharedTools.toolbarPortalEl)
+          : toolbarContent)}
 
       {/* Unified Snip Card Studio Modal (Image Flashcard + Image Occlusion + Attach to Draft) */}
       {pendingRegion && (
@@ -5264,20 +4953,37 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
               left: `${Math.max(
                 8,
                 Math.min(
-                  Math.max(8, (scrollContainerRef.current?.clientWidth ?? 700) - (selectionAiOpen ? 336 : 276)),
+                  Math.max(
+                    8,
+                    (scrollContainerRef.current?.clientWidth ?? 700) -
+                      (selectionAiOpen || selectionLookupOpen ? 336 : 312)
+                  ),
                   selectionState.x
                 )
               )}px`,
-              top: `${selectionState.y + (scrollContainerRef.current?.scrollTop ?? 0)}px`,
+              top: `${selectionState.y}px`,
+            }}
+            onPointerDown={(e) => {
+              e.stopPropagation();
+            }}
+            onPointerUp={(e) => {
+              e.stopPropagation();
             }}
             onMouseDown={(e) => {
+              e.stopPropagation();
               const tag = (e.target as HTMLElement).tagName;
               if (tag !== 'INPUT' && tag !== 'TEXTAREA') {
                 e.preventDefault();
               }
             }}
+            onMouseUp={(e) => {
+              e.stopPropagation();
+            }}
+            onKeyUp={(e) => {
+              e.stopPropagation();
+            }}
             className={`absolute z-40 bg-metro-bg border border-metro-ink flex flex-col rounded-[2px] shadow-md ${
-              selectionAiOpen ? 'w-[324px]' : ''
+              selectionAiOpen || selectionLookupOpen ? 'w-[324px]' : ''
             }`}
           >
             {/* Compact Icon-First Selection Instrument Bar */}
@@ -5406,6 +5112,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                   onClick={() => {
                     setSelectionNoteOpen((v) => !v);
                     setSelectionAiOpen(false);
+                    setSelectionLookupOpen(false);
                   }}
                   className={`h-7 w-7 flex items-center justify-center border-r border-metro-border cursor-pointer ${
                     selectionNoteOpen
@@ -5414,6 +5121,32 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                   }`}
                 >
                   <MessageSquare className="w-3 h-3" />
+                </button>
+
+                <button
+                  type="button"
+                  data-ui-id="ctx-lookup"
+                  title={
+                    selectionLookup
+                      ? `Define: ${selectionLookup.entry.term}`
+                      : 'Search local medical dictionary'
+                  }
+                  aria-label="Define selected term"
+                  aria-pressed={selectionLookupOpen}
+                  onClick={() => {
+                    setSelectionLookupOpen((v) => !v);
+                    setSelectionNoteOpen(false);
+                    setSelectionAiOpen(false);
+                  }}
+                  className={`h-7 w-7 flex items-center justify-center border-r border-metro-border cursor-pointer ${
+                    selectionLookupOpen
+                      ? 'bg-metro-accent text-metro-accent-ink'
+                      : selectionLookup
+                      ? 'text-metro-accent hover:bg-metro-accent-soft'
+                      : 'text-metro-muted hover:text-metro-ink hover:bg-metro-surface-alt'
+                  }`}
+                >
+                  <BookMarked className="w-3 h-3" />
                 </button>
 
                 {aiEnabled && (
@@ -5426,6 +5159,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                     onClick={() => {
                       setSelectionAiOpen((v) => !v);
                       setSelectionNoteOpen(false);
+                      setSelectionLookupOpen(false);
                     }}
                     className={`h-7 w-7 flex items-center justify-center border-r border-metro-border cursor-pointer ${
                       selectionAiOpen
@@ -5493,6 +5227,31 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                   <Check className="w-3.5 h-3.5" />
                 </button>
               </form>
+            )}
+
+            {/* Zero-Network Local Medical Dictionary Lookup Popover */}
+            {selectionLookupOpen && (
+              <MedicalLookupPopover
+                initialResult={selectionLookup}
+                selectedQuery={selectionState.text}
+                docId={doc?.id}
+                page={selectionState.page}
+                onClose={() => setSelectionLookupOpen(false)}
+                onSaveAsCard={
+                  onQuickCreateCard
+                    ? (term, definition) => {
+                        onQuickCreateCard({
+                          page: selectionState.page,
+                          front: term,
+                          back: definition,
+                          sourceQuote: selectionState.text,
+                          bbox: selectionState.rects[0],
+                        });
+                        clearNativeSelection();
+                      }
+                    : undefined
+                }
+              />
             )}
 
             {/* Integrated Inline AI Panel directly inside Selection Tool */}
@@ -5658,10 +5417,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
           (() => {
             // True windowed virtualization: only mount the 1–5 pages inside the viewport window
             // so even 2,000+ page textbooks keep React & DOM footprint O(1)
-            const totalHeight =
-              readerMode === 'single'
-                ? undefined
-                : (pageMetrics[pageMetrics.length - 1]?.bottom ?? 0) + 12;
+            const totalHeight = readerMode === 'single' ? undefined : layoutTotalHeight;
 
             const windowMetrics =
               readerMode === 'single'
@@ -5678,7 +5434,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
               <div
                 className={
                   readerMode === 'single'
-                    ? 'px-3 py-3 flex flex-col items-center'
+                    ? `${fitToWidth ? 'px-1 py-2' : 'px-3 py-3'} flex flex-col items-center`
                     : 'relative w-full'
                 }
                 style={{
@@ -5747,7 +5503,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                   return (
                     <div
                       key={`${doc.id}-slot-${metric.page}`}
-                      className="absolute left-0 right-0 flex justify-center px-3"
+                      className={`absolute left-0 right-0 flex justify-center ${fitToWidth ? 'px-1' : 'px-3'}`}
                       style={{ top: metric.top }}
                     >
                       {tile}
@@ -5761,7 +5517,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
       </div>
 
       {/* Minimal Bottom-Center Card Draft / Saved Confirmation Bar */}
-      {(activeDraftHint || savedCardToast) && (
+      {isActivePane && (activeDraftHint || savedCardToast) && (
         <div
           data-ui-id="card-flow-bar"
           className="absolute bottom-3 left-1/2 -translate-x-1/2 z-40 max-w-[calc(100%-24px)] bg-metro-bg/95 border border-metro-ink rounded-[2px] px-2.5 py-1 shadow-md flex items-center gap-2 text-xs"

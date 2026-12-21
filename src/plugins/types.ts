@@ -6,6 +6,7 @@ import type {
   HighlightRecord,
   LexiconDocument,
   NormalizedRect,
+  PageCropConfig,
   PageTheme,
   ReaderMode,
 } from '../db/schema';
@@ -53,6 +54,9 @@ export interface PluginHostContext {
   theme: AppTheme;
   pageTheme: PageTheme;
   readerMode: ReaderMode;
+  pageCrop?: PageCropConfig;
+  zoom?: number;
+  fitToWidth?: boolean;
   leftPaneOpen: boolean;
   rightPaneOpen: boolean;
 

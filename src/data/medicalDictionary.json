@@ -1,0 +1,1082 @@
+[
+  {
+    "term": "Myocardial Infarction",
+    "aliases": ["MI", "heart attack", "AMI", "STEMI", "NSTEMI"],
+    "category": "Cardiology",
+    "definition": "Irreversible necrosis of cardiac myocytes caused by prolonged myocardial ischemia, most often from acute coronary artery plaque rupture and thrombosis.",
+    "keyFact": "Troponin I/T rises in 2–4 hr, peaks at 24 hr, and stays elevated 7–10 days.",
+    "etymology": "myo- (muscle) + cardi- (heart) + infarct (stuffed/dead tissue)",
+    "related": ["Ischemia", "Atherosclerosis", "Angina", "Troponin"]
+  },
+  {
+    "term": "Ischemia",
+    "aliases": ["ischemic", "ischaemia"],
+    "category": "Pathology",
+    "definition": "Inadequate blood supply to a tissue or organ, depriving cells of oxygen and metabolic substrates while impairing waste removal.",
+    "keyFact": "Reversible injury precedes irreversible necrosis; ATP depletion disrupts Na+/K+-ATPase causing cell swelling.",
+    "etymology": "isch- (hold back) + -emia (blood)",
+    "related": ["Hypoxia", "Infarction", "Necrosis", "Angina"]
+  },
+  {
+    "term": "Infarction",
+    "aliases": ["infarct"],
+    "category": "Pathology",
+    "definition": "Localized area of ischemic necrosis resulting from sudden occlusion of arterial supply or venous drainage.",
+    "keyFact": "Red (hemorrhagic) infarcts occur in dual-blood-supply organs (lung, liver, bowel); white (anemic) infarcts in solid end-artery organs (heart, spleen, kidney).",
+    "related": ["Ischemia", "Necrosis", "Thrombosis", "Embolism"]
+  },
+  {
+    "term": "Angina",
+    "aliases": ["angina pectoris", "stable angina", "unstable angina"],
+    "category": "Cardiology",
+    "definition": "Substernal chest pain or pressure caused by transient myocardial ischemia without myocyte necrosis.",
+    "keyFact": "Stable angina resolves with rest or nitroglycerin; unstable angina occurs at rest and signals acute coronary syndrome.",
+    "related": ["Ischemia", "Myocardial Infarction", "Atherosclerosis"]
+  },
+  {
+    "term": "Heart Failure",
+    "aliases": ["HF", "CHF", "congestive heart failure", "HFrEF", "HFpEF"],
+    "category": "Cardiology",
+    "definition": "Clinical syndrome in which impaired ventricular filling or ejection prevents the heart from maintaining adequate cardiac output at normal filling pressures.",
+    "keyFact": "Left HF causes pulmonary edema and dyspnea; right HF causes JVP elevation, hepatomegaly, and peripheral edema.",
+    "related": ["Cardiac Output", "Ejection Fraction", "BNP", "Preload", "Afterload"]
+  },
+  {
+    "term": "Cardiac Output",
+    "aliases": ["CO"],
+    "category": "Physiology",
+    "definition": "Volume of blood pumped by each ventricle per minute, equal to heart rate multiplied by stroke volume (CO = HR × SV).",
+    "keyFact": "Normal resting CO is approximately 4.5–5.5 L/min.",
+    "related": ["Stroke Volume", "Preload", "Afterload", "Ejection Fraction"]
+  },
+  {
+    "term": "Stroke Volume",
+    "aliases": ["SV"],
+    "category": "Physiology",
+    "definition": "Volume of blood ejected from the left ventricle per heartbeat (SV = EDV − ESV).",
+    "keyFact": "Increased by higher preload, higher contractility, or lower afterload.",
+    "related": ["Cardiac Output", "Ejection Fraction", "Preload", "Afterload"]
+  },
+  {
+    "term": "Ejection Fraction",
+    "aliases": ["EF", "LVEF"],
+    "category": "Cardiology",
+    "definition": "Fraction of end-diastolic blood volume ejected from the left ventricle during systole (EF = SV / EDV).",
+    "keyFact": "Normal LVEF is 55–70%; HFrEF is defined as ≤40%.",
+    "related": ["Stroke Volume", "Heart Failure", "Cardiac Output"]
+  },
+  {
+    "term": "Preload",
+    "aliases": ["EDV", "end-diastolic volume"],
+    "category": "Physiology",
+    "definition": "Ventricular wall stress or stretch at the end of diastole, proportional to end-diastolic volume and venous return.",
+    "keyFact": "Per Frank–Starling law, greater preload increases stroke volume up to physiologic limits.",
+    "related": ["Afterload", "Stroke Volume", "Heart Failure"]
+  },
+  {
+    "term": "Afterload",
+    "aliases": ["TPR", "SVR"],
+    "category": "Physiology",
+    "definition": "Load or resistance against which the ventricle must contract to eject blood, approximated by arterial systolic pressure.",
+    "keyFact": "Chronic hypertension raises afterload, driving concentric left ventricular hypertrophy.",
+    "related": ["Preload", "Hypertension", "Hypertrophy", "Stroke Volume"]
+  },
+  {
+    "term": "Atherosclerosis",
+    "aliases": ["atheroma", "atherosclerotic plaque"],
+    "category": "Pathology",
+    "definition": "Chronic inflammatory buildup of lipid-laden plaques (cholesterol, macrophages, smooth muscle) within the tunica intima of medium and large arteries.",
+    "keyFact": "Endothelial injury recruits LDL and monocytes forming foam cells; thin fibrous cap rupture triggers thrombosis.",
+    "related": ["Thrombosis", "Myocardial Infarction", "Ischemia", "Hypertension"]
+  },
+  {
+    "term": "Hypertension",
+    "aliases": ["HTN", "high blood pressure"],
+    "category": "Cardiology",
+    "definition": "Persistent elevation of systemic arterial blood pressure (≥130/80 mmHg in ACC/AHA guidelines) increasing end-organ vascular risk.",
+    "keyFact": "Major modifiable risk factor for stroke, MI, heart failure, and chronic kidney disease.",
+    "etymology": "hyper- (excessive) + tension (pressure)",
+    "related": ["Afterload", "Atherosclerosis", "Hypertrophy", "CKD"]
+  },
+  {
+    "term": "Bradycardia",
+    "aliases": ["bradyarrhythmia", "sinus bradycardia"],
+    "category": "Cardiology",
+    "definition": "Resting heart rate below 60 beats per minute, physiologic in athletes or pathologic in SA/AV node dysfunction and beta-blocker toxicity.",
+    "etymology": "brady- (slow) + -cardia (heart)",
+    "related": ["Tachycardia", "Arrhythmia", "ECG"]
+  },
+  {
+    "term": "Tachycardia",
+    "aliases": ["tachyarrhythmia", "sinus tachycardia", "SVT", "VT"],
+    "category": "Cardiology",
+    "definition": "Resting heart rate exceeding 100 beats per minute, arising from heightened sympathetic tone, fever, hypovolemia, or ectopic/re-entrant foci.",
+    "etymology": "tachy- (fast) + -cardia (heart)",
+    "related": ["Bradycardia", "Arrhythmia", "Atrial Fibrillation"]
+  },
+  {
+    "term": "Atrial Fibrillation",
+    "aliases": ["AFib", "AF", "a-fib"],
+    "category": "Cardiology",
+    "definition": "Supraventricular tachyarrhythmia characterized by chaotic, uncoordinated atrial activation leading to an irregularly irregular ventricular rhythm.",
+    "keyFact": "ECG shows absent P waves and narrow QRS complexes; stasis in the left atrial appendage risks cardioembolic stroke.",
+    "related": ["Tachycardia", "Arrhythmia", "Embolism", "Stroke"]
+  },
+  {
+    "term": "Arrhythmia",
+    "aliases": ["dysrhythmia"],
+    "category": "Cardiology",
+    "definition": "Any abnormality in the origin, rate, regularity, or conduction of the cardiac electrical impulse.",
+    "related": ["Bradycardia", "Tachycardia", "Atrial Fibrillation", "ECG"]
+  },
+  {
+    "term": "Troponin",
+    "aliases": ["cTnI", "cTnT", "hs-troponin"],
+    "category": "Cardiology",
+    "definition": "Regulatory protein complex (I, C, T) in cardiac and skeletal muscle; cardiac-specific isoforms are the gold-standard biomarker for acute myocardial injury.",
+    "keyFact": "Most sensitive and specific marker for MI; rises within 2–4 hours.",
+    "related": ["Myocardial Infarction", "BNP"]
+  },
+  {
+    "term": "BNP",
+    "aliases": ["B-type natriuretic peptide", "NT-proBNP"],
+    "category": "Cardiology",
+    "definition": "Hormone released by ventricular myocytes in response to wall stretch and volume overload, promoting natriuresis and vasodilation.",
+    "keyFact": "Useful for ruling out acute heart failure when low.",
+    "related": ["Heart Failure", "Preload", "Edema"]
+  },
+  {
+    "term": "ECG",
+    "aliases": ["EKG", "electrocardiogram", "electrocardiography"],
+    "category": "Cardiology",
+    "definition": "Non-invasive surface recording of the heart's electrical depolarization and repolarization cycle over time.",
+    "keyFact": "P wave = atrial depolarization, QRS = ventricular depolarization, T wave = ventricular repolarization.",
+    "related": ["Arrhythmia", "Myocardial Infarction", "Atrial Fibrillation"]
+  },
+  {
+    "term": "JVP",
+    "aliases": ["jugular venous pressure"],
+    "category": "Cardiology",
+    "definition": "Indirect bedside estimate of right atrial pressure (central venous pressure) observed in the internal jugular vein.",
+    "keyFact": "Normal JVP is ≤3–4 cm above the sternal angle (~8 cm H2O).",
+    "related": ["Heart Failure", "Preload"]
+  },
+  {
+    "term": "Pericarditis",
+    "aliases": ["acute pericarditis"],
+    "category": "Cardiology",
+    "definition": "Inflammation of the pericardial sac presenting with sharp pleuritic chest pain relieved by leaning forward and a pericardial friction rub.",
+    "keyFact": "ECG shows diffuse saddle-shaped ST elevations with PR depression.",
+    "etymology": "peri- (around) + cardi- (heart) + -itis (inflammation)",
+    "related": ["Tamponade", "Effusion", "ECG"]
+  },
+  {
+    "term": "Tamponade",
+    "aliases": ["cardiac tamponade"],
+    "category": "Cardiology",
+    "definition": "Life-threatening compression of the heart by rapid or large pericardial fluid accumulation that impairs diastolic filling and cardiac output.",
+    "keyFact": "Beck triad: hypotension, muffled heart sounds, and elevated JVP; also pulsus paradoxus (>10 mmHg inspiratory SBP drop).",
+    "related": ["Pericarditis", "Effusion", "Shock", "JVP"]
+  },
+  {
+    "term": "Shock",
+    "aliases": ["circulatory shock", "cardiogenic shock", "septic shock", "hypovolemic shock", "anaphylactic shock"],
+    "category": "Pathology",
+    "definition": "Systemic state of critical tissue hypoperfusion causing cellular hypoxia, lactic acidosis, and multi-organ dysfunction.",
+    "keyFact": "Four major types: hypovolemic, cardiogenic, distributive (septic/anaphylactic/neurogenic), and obstructive.",
+    "related": ["Sepsis", "Hypoxia", "Acidosis", "Anaphylaxis"]
+  },
+  {
+    "term": "Thrombosis",
+    "aliases": ["thrombus", "DVT", "deep vein thrombosis"],
+    "category": "Pathology",
+    "definition": "Pathologic intravascular formation of a blood clot composed of fibrin, platelets, and red cells.",
+    "keyFact": "Virchow triad: endothelial injury, abnormal blood flow (stasis/turbulence), and hypercoagulability.",
+    "related": ["Embolism", "Pulmonary Embolism", "DIC", "Atherosclerosis"]
+  },
+  {
+    "term": "Embolism",
+    "aliases": ["embolus", "thromboembolism"],
+    "category": "Pathology",
+    "definition": "Intravascular mass (solid, liquid, or gas) carried by blood from its origin to obstruct a distant vessel.",
+    "keyFact": "Most emboli are dislodged deep venous thrombi traveling to the pulmonary arteries.",
+    "related": ["Thrombosis", "Pulmonary Embolism", "Infarction", "Stroke"]
+  },
+  {
+    "term": "Pulmonary Embolism",
+    "aliases": ["PE"],
+    "category": "Pulmonology",
+    "definition": "Sudden obstruction of one or more pulmonary arterial branches, typically by a thrombus originating from lower-extremity deep veins.",
+    "keyFact": "Causes acute V/Q mismatch (dead space), dyspnea, pleuritic pain, tachycardia, and potential right heart strain.",
+    "related": ["Thrombosis", "Embolism", "Hypoxia", "Dyspnea"]
+  },
+  {
+    "term": "COPD",
+    "aliases": ["chronic obstructive pulmonary disease", "emphysema", "chronic bronchitis"],
+    "category": "Pulmonology",
+    "definition": "Persistent, largely irreversible airflow limitation caused by airway inflammation (chronic bronchitis) and alveolar wall destruction (emphysema), most commonly from smoking.",
+    "keyFact": "Spirometry shows decreased FEV1/FVC (<0.70) and increased residual volume/total lung capacity.",
+    "related": ["Asthma", "Hypoxia", "Hypercapnia", "Dyspnea"]
+  },
+  {
+    "term": "Asthma",
+    "aliases": ["bronchial asthma"],
+    "category": "Pulmonology",
+    "definition": "Chronic inflammatory airway disease with reversible bronchoconstriction, airway hyperresponsiveness, and mucus plugging.",
+    "keyFact": "Reversible obstructive pattern: FEV1 improves ≥12% and ≥200 mL after bronchodilator.",
+    "related": ["COPD", "Anaphylaxis", "Hypersensitivity", "Dyspnea"]
+  },
+  {
+    "term": "ARDS",
+    "aliases": ["acute respiratory distress syndrome"],
+    "category": "Pulmonology",
+    "definition": "Severe acute lung injury with diffuse alveolar damage, increased capillary permeability, non-cardiogenic pulmonary edema, and refractory hypoxemia.",
+    "keyFact": "Hallmark histology: hyaline membranes lining alveolar ducts; PaO2/FiO2 ≤300 mmHg.",
+    "related": ["Edema", "Hypoxia", "Sepsis", "Inflammation"]
+  },
+  {
+    "term": "Hypoxia",
+    "aliases": ["hypoxic", "hypoxemia", "hypoxemic"],
+    "category": "Physiology",
+    "definition": "Hypoxia is reduced oxygen delivery/availability at the tissue level; hypoxemia specifically denotes low arterial oxygen tension (PaO2).",
+    "keyFact": "Five causes of hypoxemia: V/Q mismatch, shunt, diffusion limitation, hypoventilation, and low inspired FiO2.",
+    "etymology": "hypo- (low) + ox- (oxygen) + -ia (state)",
+    "related": ["Ischemia", "Dyspnea", "Cyanosis", "Hypercapnia"]
+  },
+  {
+    "term": "Hypercapnia",
+    "aliases": ["hypercarbia"],
+    "category": "Physiology",
+    "definition": "Abnormally elevated arterial carbon dioxide tension (PaCO2 > 45 mmHg), typically due to alveolar hypoventilation.",
+    "keyFact": "Causes acute respiratory acidosis, cerebral vasodilation, and decreased consciousness in severe cases.",
+    "etymology": "hyper- (excessive) + capn- (smoke/CO2) + -ia",
+    "related": ["Acidosis", "Hypoxia", "COPD", "ABG"]
+  },
+  {
+    "term": "Dyspnea",
+    "aliases": ["shortness of breath", "SOB", "orthopnea"],
+    "category": "Pulmonology",
+    "definition": "Subjective sensation of uncomfortable, labored, or difficult breathing.",
+    "etymology": "dys- (difficult) + -pnea (breathing)",
+    "related": ["Hypoxia", "Heart Failure", "COPD", "Pulmonary Embolism"]
+  },
+  {
+    "term": "Pneumonia",
+    "aliases": ["CAP", "HAP", "VAP"],
+    "category": "Pulmonology",
+    "definition": "Acute infection of the lung parenchyma leading to alveolar exudation, consolidation, and impaired gas exchange.",
+    "keyFact": "Streptococcus pneumoniae is the most common cause of community-acquired lobar pneumonia.",
+    "etymology": "pneumon- (lung) + -ia (condition)",
+    "related": ["Hypoxia", "Effusion", "Sepsis", "Inflammation"]
+  },
+  {
+    "term": "Pleural Effusion",
+    "aliases": ["effusion"],
+    "category": "Pulmonology",
+    "definition": "Abnormal accumulation of fluid within the pleural space, classified as transudate or exudate using Light criteria.",
+    "keyFact": "Exudate if pleural/serum protein >0.5, LDH >0.6, or pleural LDH >2/3 upper limit of normal.",
+    "related": ["Heart Failure", "Pneumonia", "Edema", "Dyspnea"]
+  },
+  {
+    "term": "Pneumothorax",
+    "aliases": ["tension pneumothorax", "collapsed lung"],
+    "category": "Pulmonology",
+    "definition": "Entry of air into the pleural cavity causing loss of negative intrapleural pressure and partial or complete lung collapse.",
+    "keyFact": "Tension pneumothorax shifts the trachea away from the affected side and demands immediate needle decompression.",
+    "etymology": "pneumo- (air) + thorax (chest)",
+    "related": ["Dyspnea", "Hypoxia", "Shock"]
+  },
+  {
+    "term": "Cyanosis",
+    "aliases": ["cyanotic"],
+    "category": "Physiology",
+    "definition": "Bluish discoloration of skin or mucous membranes when deoxygenated hemoglobin exceeds approximately 5 g/dL.",
+    "keyFact": "Central cyanosis affects lips/tongue (low SaO2); peripheral cyanosis affects digits (local stasis/vasoconstriction).",
+    "related": ["Hypoxia", "Hemoglobin"]
+  },
+  {
+    "term": "Stroke",
+    "aliases": ["CVA", "cerebrovascular accident", "ischemic stroke", "hemorrhagic stroke", "TIA"],
+    "category": "Neurology",
+    "definition": "Acute focal neurologic deficit lasting >24 hours (or with infarction on imaging) caused by sudden interruption of cerebral blood flow or hemorrhage.",
+    "keyFact": "Exclude hemorrhage on non-contrast head CT before giving thrombolysis (tPA) for ischemic stroke.",
+    "related": ["Ischemia", "Atrial Fibrillation", "Hypertension", "Embolism"]
+  },
+  {
+    "term": "Multiple Sclerosis",
+    "aliases": ["MS"],
+    "category": "Neurology",
+    "definition": "Autoimmune demyelinating disorder of the central nervous system producing neurologic lesions separated in time and space.",
+    "keyFact": "CSF often shows oligoclonal IgG bands; MRI shows periventricular white-matter plaques.",
+    "related": ["Demyelination", "Autoimmunity", "Optic Neuritis"]
+  },
+  {
+    "term": "Demyelination",
+    "aliases": ["demyelinating", "myelin"],
+    "category": "Neurology",
+    "definition": "Loss or damage of the insulating myelin sheath surrounding axons, slowing or blocking saltatory action potential conduction.",
+    "keyFact": "CNS demyelination targets oligodendrocytes (e.g., MS); PNS targets Schwann cells (e.g., Guillain–Barré).",
+    "related": ["Multiple Sclerosis", "Action Potential", "Neuropathy"]
+  },
+  {
+    "term": "Action Potential",
+    "aliases": ["AP", "depolarization", "repolarization"],
+    "category": "Physiology",
+    "definition": "All-or-none rapid electrical impulse propagated along excitable membranes via voltage-gated Na+ influx followed by K+ efflux.",
+    "keyFact": "Absolute refractory period prevents summation and ensures unidirectional propagation.",
+    "related": ["Demyelination", "ECG", "Hyperkalemia"]
+  },
+  {
+    "term": "Neuropathy",
+    "aliases": ["peripheral neuropathy", "polyneuropathy"],
+    "category": "Neurology",
+    "definition": "Structural or functional disorder of peripheral nerves causing sensory loss, paresthesia, burning pain, or motor weakness.",
+    "keyFact": "Diabetes mellitus is the most common cause of length-dependent 'stocking-glove' neuropathy.",
+    "etymology": "neuro- (nerve) + -pathy (disease)",
+    "related": ["Diabetes Mellitus", "Demyelination"]
+  },
+  {
+    "term": "Seizure",
+    "aliases": ["epilepsy", "status epilepticus", "convulsion"],
+    "category": "Neurology",
+    "definition": "Transient clinical episode caused by abnormal excessive or synchronous neuronal electrical activity in the brain.",
+    "keyFact": "Status epilepticus is continuous seizure activity ≥5 min or recurrent seizures without full recovery; treat first-line with benzodiazepines.",
+    "related": ["Action Potential", "Hypoglycemia", "Hyponatremia"]
+  },
+  {
+    "term": "Meningitis",
+    "aliases": ["bacterial meningitis", "viral meningitis"],
+    "category": "Neurology",
+    "definition": "Inflammation of the leptomeninges (pia and arachnoid) surrounding the brain and spinal cord, presenting with fever, headache, and nuchal rigidity.",
+    "keyFact": "Bacterial CSF: elevated neutrophils, high protein, low glucose; viral CSF: lymphocytes, normal glucose.",
+    "etymology": "mening- (membrane) + -itis (inflammation)",
+    "related": ["Encephalitis", "Inflammation", "Sepsis"]
+  },
+  {
+    "term": "Encephalitis",
+    "aliases": ["viral encephalitis"],
+    "category": "Neurology",
+    "definition": "Inflammation of the brain parenchyma itself, producing altered mental status, focal deficits, or seizures in addition to fever.",
+    "keyFact": "HSV-1 encephalitis classically involves the temporal lobes; treat empirically with IV acyclovir.",
+    "etymology": "encephal- (brain) + -itis (inflammation)",
+    "related": ["Meningitis", "Seizure"]
+  },
+  {
+    "term": "ALS",
+    "aliases": ["amyotrophic lateral sclerosis", "Lou Gehrig disease"],
+    "category": "Neurology",
+    "definition": "Progressive neurodegenerative disease selectively affecting both upper and lower motor neurons with preserved sensation and cognition.",
+    "keyFact": "Combines UMN signs (hyperreflexia, spasticity) and LMN signs (fasciculations, atrophy, weakness).",
+    "related": ["Atrophy", "Neuropathy"]
+  },
+  {
+    "term": "Parkinson Disease",
+    "aliases": ["PD", "parkinsonism"],
+    "category": "Neurology",
+    "definition": "Neurodegenerative disorder characterized by loss of dopaminergic neurons in the substantia nigra pars compacta and α-synuclein Lewy bodies.",
+    "keyFact": "TRAP: Tremor (resting pill-rolling), Rigidity (cogwheel), Akinesia/bradykinesia, Postural instability.",
+    "related": ["Bradykinesia", "Dopamine"]
+  },
+  {
+    "term": "AKI",
+    "aliases": ["acute kidney injury", "acute renal failure", "ARF"],
+    "category": "Renal",
+    "definition": "Rapid decline in glomerular filtration rate over hours to days causing retention of nitrogenous waste (creatinine/BUN) and fluid/electrolyte imbalance.",
+    "keyFact": "Classified into prerenal (hypoperfusion, BUN/Cr >20:1), intrinsic (ATN/AIN/GN), and postrenal (obstruction).",
+    "related": ["CKD", "GFR", "Hyperkalemia", "Acidosis"]
+  },
+  {
+    "term": "CKD",
+    "aliases": ["chronic kidney disease", "ESRD"],
+    "category": "Renal",
+    "definition": "Persistent structural or functional kidney abnormality (eGFR <60 mL/min/1.73 m2 or albuminuria) lasting ≥3 months.",
+    "keyFact": "Leads to anemia (low EPO), secondary hyperparathyroidism (low calcitriol/high phosphate), and hypertension.",
+    "related": ["AKI", "GFR", "Anemia", "Hypertension", "Hyperkalemia"]
+  },
+  {
+    "term": "GFR",
+    "aliases": ["eGFR", "glomerular filtration rate"],
+    "category": "Renal",
+    "definition": "Volume of plasma filtered across the glomerular capillaries into Bowman space per unit time (~90–120 mL/min).",
+    "keyFact": "Inulin clearance measures exact GFR; serum creatinine is used clinically to estimate eGFR.",
+    "related": ["AKI", "CKD", "Nephrotic Syndrome", "Nephritic Syndrome"]
+  },
+  {
+    "term": "Nephrotic Syndrome",
+    "aliases": ["nephrosis", "minimal change disease", "FSGS"],
+    "category": "Renal",
+    "definition": "Glomerular podocyte injury causing heavy proteinuria (>3.5 g/day), hypoalbuminemia, generalized edema, and hyperlipidemia.",
+    "keyFact": "Loss of antithrombin III predisposes to renal vein thrombosis and hypercoagulability.",
+    "related": ["Nephritic Syndrome", "Edema", "Thrombosis", "GFR"]
+  },
+  {
+    "term": "Nephritic Syndrome",
+    "aliases": ["glomerulonephritis", "GN"],
+    "category": "Renal",
+    "definition": "Inflammatory glomerular basement membrane damage presenting with hematuria, dysmorphic RBCs/RBC casts, hypertension, and modest proteinuria (<3.5 g/day).",
+    "keyFact": "RBC casts in urine sediment are pathognomonic for glomerular bleeding.",
+    "related": ["Nephrotic Syndrome", "Hypertension", "AKI"]
+  },
+  {
+    "term": "Hyperkalemia",
+    "aliases": ["high potassium"],
+    "category": "Renal",
+    "definition": "Serum potassium >5.0 mEq/L, risking life-threatening cardiac arrhythmias due to altered resting membrane potential.",
+    "keyFact": "ECG: peaked T waves → prolonged PR/flat P → widened QRS → sine wave. IV calcium stabilizes myocardium immediately.",
+    "etymology": "hyper- (high) + kal- (potassium) + -emia (blood)",
+    "related": ["Hypokalemia", "AKI", "ECG", "Acidosis"]
+  },
+  {
+    "term": "Hypokalemia",
+    "aliases": ["low potassium"],
+    "category": "Renal",
+    "definition": "Serum potassium <3.5 mEq/L, causing muscle weakness, cramps, ileus, and cardiac arrhythmias.",
+    "keyFact": "ECG shows flattened T waves, ST depression, and prominent U waves.",
+    "etymology": "hypo- (low) + kal- (potassium) + -emia (blood)",
+    "related": ["Hyperkalemia", "Alkalosis", "ECG"]
+  },
+  {
+    "term": "Hyponatremia",
+    "aliases": ["low sodium"],
+    "category": "Renal",
+    "definition": "Serum sodium <135 mEq/L, typically reflecting excess free water relative to sodium (e.g., SIADH, HF, cirrhosis).",
+    "keyFact": "Correct chronic hyponatremia slowly (<8 mEq/L per 24 h) to avoid osmotic demyelination syndrome.",
+    "etymology": "hypo- (low) + natr- (sodium) + -emia (blood)",
+    "related": ["Hypernatremia", "Demyelination", "Seizure"]
+  },
+  {
+    "term": "Hypernatremia",
+    "aliases": ["high sodium"],
+    "category": "Renal",
+    "definition": "Serum sodium >145 mEq/L, caused by net free water loss (e.g., diabetes insipidus, dehydration) causing intracellular dehydration.",
+    "etymology": "hyper- (high) + natr- (sodium) + -emia (blood)",
+    "related": ["Hyponatremia", "Osmosis"]
+  },
+  {
+    "term": "Acidosis",
+    "aliases": ["metabolic acidosis", "respiratory acidosis", "acidemia"],
+    "category": "Physiology",
+    "definition": "Pathologic process lowering arterial pH (<7.35), either via decreased HCO3− (metabolic) or increased PaCO2 (respiratory).",
+    "keyFact": "MUDPILES anion gap causes: Methanol, Uremia, DKA, Propylene glycol, Iron/INH, Lactic acidosis, Ethylene glycol, Salicylates.",
+    "related": ["Alkalosis", "DKA", "ABG", "Hypercapnia"]
+  },
+  {
+    "term": "Alkalosis",
+    "aliases": ["metabolic alkalosis", "respiratory alkalosis", "alkalemia"],
+    "category": "Physiology",
+    "definition": "Pathologic process raising arterial pH (>7.45), via increased HCO3− (vomiting, loop diuretics) or decreased PaCO2 (hyperventilation).",
+    "related": ["Acidosis", "ABG", "Hypokalemia"]
+  },
+  {
+    "term": "ABG",
+    "aliases": ["arterial blood gas"],
+    "category": "Physiology",
+    "definition": "Laboratory measurement of arterial pH, PaCO2, PaO2, and HCO3− used to evaluate oxygenation and acid–base status.",
+    "keyFact": "Normal values: pH 7.35–7.45, PaCO2 35–45 mmHg, HCO3− 22–26 mEq/L.",
+    "related": ["Acidosis", "Alkalosis", "Hypoxia", "Hypercapnia"]
+  },
+  {
+    "term": "Diabetes Mellitus",
+    "aliases": ["DM", "T1DM", "T2DM", "diabetes"],
+    "category": "Endocrine",
+    "definition": "Chronic metabolic disorder of persistent hyperglycemia resulting from autoimmune insulin deficiency (T1DM) or peripheral insulin resistance (T2DM).",
+    "keyFact": "Diagnosed with HbA1c ≥6.5%, fasting glucose ≥126 mg/dL, or random glucose ≥200 mg/dL with symptoms.",
+    "related": ["DKA", "HHS", "Hypoglycemia", "Neuropathy", "CKD"]
+  },
+  {
+    "term": "DKA",
+    "aliases": ["diabetic ketoacidosis"],
+    "category": "Endocrine",
+    "definition": "Acute life-threatening complication of insulin deficiency marked by hyperglycemia, high-anion-gap metabolic acidosis, and ketonemia.",
+    "keyFact": "Check serum potassium before starting IV insulin; replace K+ if <3.3 mEq/L to avoid fatal arrhythmia.",
+    "related": ["Diabetes Mellitus", "Acidosis", "HHS", "Hyperkalemia"]
+  },
+  {
+    "term": "HHS",
+    "aliases": ["hyperosmolar hyperglycemic state"],
+    "category": "Endocrine",
+    "definition": "Extreme hyperglycemia (>600 mg/dL) and severe hyperosmolarity (>320 mOsm/kg) without significant ketoacidosis, typically seen in T2DM.",
+    "keyFact": "Cornerstone of initial management is aggressive IV isotonic fluid resuscitation.",
+    "related": ["Diabetes Mellitus", "DKA", "Hypernatremia"]
+  },
+  {
+    "term": "Hypoglycemia",
+    "aliases": ["low blood sugar"],
+    "category": "Endocrine",
+    "definition": "Low plasma glucose (<70 mg/dL) producing autonomic symptoms (tremor, diaphoresis) and neuroglycopenia (confusion, seizures).",
+    "keyFact": "Whipple triad: low glucose, compatible symptoms, and resolution upon glucose correction.",
+    "etymology": "hypo- (low) + glyc- (sugar) + -emia (blood)",
+    "related": ["Diabetes Mellitus", "Seizure"]
+  },
+  {
+    "term": "Hypothyroidism",
+    "aliases": ["myxedema", "Hashimoto"],
+    "category": "Endocrine",
+    "definition": "Deficiency of thyroid hormones (T3/T4) causing slowed metabolism, fatigue, cold intolerance, weight gain, constipation, and bradycardia.",
+    "keyFact": "Primary hypothyroidism shows high TSH and low free T4; Hashimoto thyroiditis is the leading cause in iodine-sufficient regions.",
+    "related": ["Hyperthyroidism", "Bradycardia"]
+  },
+  {
+    "term": "Hyperthyroidism",
+    "aliases": ["thyrotoxicosis", "Graves disease"],
+    "category": "Endocrine",
+    "definition": "Excess thyroid hormone action causing weight loss, heat intolerance, tremor, palpitations, and atrial fibrillation.",
+    "keyFact": "Graves disease features TSH-receptor stimulating antibodies, exophthalmos, and pretibial myxedema.",
+    "related": ["Hypothyroidism", "Tachycardia", "Atrial Fibrillation"]
+  },
+  {
+    "term": "Cushing Syndrome",
+    "aliases": ["hypercortisolism"],
+    "category": "Endocrine",
+    "definition": "Chronic glucocorticoid excess producing central obesity, purple striae, moon facies, hypertension, hyperglycemia, and osteoporosis.",
+    "keyFact": "Most common cause is exogenous corticosteroid use; screen with 24-h urine cortisol, late-night salivary cortisol, or low-dose dexamethasone suppression.",
+    "related": ["Addison Disease", "Hypertension", "Diabetes Mellitus"]
+  },
+  {
+    "term": "Addison Disease",
+    "aliases": ["adrenal insufficiency", "primary adrenal insufficiency"],
+    "category": "Endocrine",
+    "definition": "Destruction of the adrenal cortex causing deficiency of cortisol and aldosterone, with hypotension, hyponatremia, hyperkalemia, and hyperpigmentation.",
+    "keyFact": "Elevated ACTH stimulates melanocortin receptors, darkening palmar creases and oral mucosa.",
+    "related": ["Cushing Syndrome", "Hyponatremia", "Hyperkalemia"]
+  },
+  {
+    "term": "Anemia",
+    "aliases": ["anemic", "iron deficiency anemia", "megaloblastic anemia"],
+    "category": "Hematology",
+    "definition": "Reduced circulating red blood cell mass or hemoglobin concentration impairing blood oxygen-carrying capacity.",
+    "keyFact": "Classify by MCV: microcytic (<80 fL, e.g., iron deficiency, thalassemia), normocytic (80–100), macrocytic (>100, e.g., B12/folate).",
+    "etymology": "an- (without) + -emia (blood)",
+    "related": ["Hemoglobin", "CBC", "CKD", "Thrombocytopenia"]
+  },
+  {
+    "term": "Thrombocytopenia",
+    "aliases": ["low platelets"],
+    "category": "Hematology",
+    "definition": "Platelet count below 150,000/µL, increasing risk of mucocutaneous bleeding (petechiae, purpura, epistaxis).",
+    "keyFact": "Severe spontaneous bleeding risk rises markedly below 10,000–20,000/µL.",
+    "etymology": "thromb- (clot) + cyto- (cell) + -penia (deficiency)",
+    "related": ["DIC", "CBC", "Anemia", "Leukocytosis"]
+  },
+  {
+    "term": "Leukocytosis",
+    "aliases": ["high WBC"],
+    "category": "Hematology",
+    "definition": "Elevated white blood cell count (>11,000/µL), commonly driven by infection, inflammation, stress, steroids, or malignancy.",
+    "etymology": "leuk- (white) + cyto- (cell) + -osis (increase)",
+    "related": ["Leukopenia", "CBC", "Sepsis", "Inflammation"]
+  },
+  {
+    "term": "Leukopenia",
+    "aliases": ["neutropenia", "low WBC"],
+    "category": "Hematology",
+    "definition": "Reduced white blood cell count (<4,000/µL), impairing host defense against bacterial, fungal, or viral infections.",
+    "etymology": "leuk- (white) + -penia (deficiency)",
+    "related": ["Leukocytosis", "CBC", "Sepsis"]
+  },
+  {
+    "term": "DIC",
+    "aliases": ["disseminated intravascular coagulation"],
+    "category": "Hematology",
+    "definition": "Systemic pathologic activation of coagulation consuming platelets and clotting factors, causing simultaneous microvascular thrombosis and severe bleeding.",
+    "keyFact": "Labs: prolonged PT/PTT, low platelets, low fibrinogen, high D-dimer, and schistocytes on smear.",
+    "related": ["Thrombosis", "Thrombocytopenia", "Sepsis", "Shock"]
+  },
+  {
+    "term": "CBC",
+    "aliases": ["complete blood count", "FBC"],
+    "category": "Hematology",
+    "definition": "Core hematology panel measuring hemoglobin, hematocrit, red cells, MCV, white blood cell count/differential, and platelets.",
+    "related": ["Anemia", "Hemoglobin", "Thrombocytopenia", "Leukocytosis"]
+  },
+  {
+    "term": "Hemoglobin",
+    "aliases": ["Hb", "Hgb"],
+    "category": "Hematology",
+    "definition": "Iron-containing tetrameric protein inside erythrocytes that reversibly binds and transports oxygen from lungs to tissues.",
+    "keyFact": "Right shift of the O2 dissociation curve (CADET, face Right: CO2, Acid, 2,3-BPG, Exercise, Temp) promotes O2 unloading.",
+    "related": ["Anemia", "Cyanosis", "CBC", "Hypoxia"]
+  },
+  {
+    "term": "Sepsis",
+    "aliases": ["septic", "bacteremia"],
+    "category": "Microbiology",
+    "definition": "Life-threatening organ dysfunction caused by a dysregulated host immune response to infection.",
+    "keyFact": "Septic shock = sepsis requiring vasopressors to maintain MAP ≥65 mmHg with lactate >2 mmol/L despite fluid resuscitation.",
+    "related": ["Shock", "Inflammation", "DIC", "Cytokine"]
+  },
+  {
+    "term": "Inflammation",
+    "aliases": ["inflammatory", "acute inflammation", "chronic inflammation"],
+    "category": "Pathology",
+    "definition": "Protective vascular and cellular response to injury or infection aimed at eliminating the cause and initiating tissue repair.",
+    "keyFact": "Five cardinal signs: rubor (redness), calor (heat), tumor (swelling), dolor (pain), functio laesa (loss of function).",
+    "related": ["Edema", "Cytokine", "Sepsis", "Necrosis"]
+  },
+  {
+    "term": "Cytokine",
+    "aliases": ["cytokines", "interleukin", "IL-1", "IL-6", "TNF-alpha"],
+    "category": "Immunology",
+    "definition": "Small secreted signaling proteins produced by immune and stromal cells that regulate inflammation, hematopoiesis, and host defense.",
+    "keyFact": "IL-1, IL-6, and TNF-α are key systemic pyrogens mediating fever and acute-phase reactant synthesis.",
+    "related": ["Inflammation", "Sepsis", "Autoimmunity"]
+  },
+  {
+    "term": "Autoimmunity",
+    "aliases": ["autoimmune"],
+    "category": "Immunology",
+    "definition": "Loss of immune self-tolerance leading to adaptive B- or T-cell-mediated damage against the host's own tissues.",
+    "related": ["SLE", "Rheumatoid Arthritis", "Multiple Sclerosis", "Hypersensitivity"]
+  },
+  {
+    "term": "SLE",
+    "aliases": ["systemic lupus erythematosus", "lupus"],
+    "category": "Immunology",
+    "definition": "Chronic multisystem autoimmune disease driven by immune-complex deposition (type III hypersensitivity), classically affecting young women.",
+    "keyFact": "ANA is sensitive; anti-dsDNA and anti-Smith antibodies are highly specific. Malar rash spares nasolabial folds.",
+    "related": ["Autoimmunity", "Hypersensitivity", "Nephritic Syndrome"]
+  },
+  {
+    "term": "Rheumatoid Arthritis",
+    "aliases": ["RA"],
+    "category": "Immunology",
+    "definition": "Symmetric chronic inflammatory polyarthritis driven by pannus formation causing marginal joint erosions, classically involving MCP/PIP joints and sparing DIPs.",
+    "keyFact": "Morning stiffness >1 hr that improves with activity; anti-CCP is more specific than rheumatoid factor.",
+    "related": ["Autoimmunity", "Inflammation", "SLE"]
+  },
+  {
+    "term": "Hypersensitivity",
+    "aliases": ["type I hypersensitivity", "type II", "type III", "type IV", "allergy"],
+    "category": "Immunology",
+    "definition": "Exaggerated or inappropriate immune response causing host tissue injury, classified into Types I (IgE), II (cytotoxic Ab), III (immune complex), and IV (T-cell mediated).",
+    "keyFact": "ACID mnemonic: Anaphylactic (I), Cytotoxic (II), Immune complex (III), Delayed (IV).",
+    "related": ["Anaphylaxis", "Autoimmunity", "Asthma", "SLE"]
+  },
+  {
+    "term": "Anaphylaxis",
+    "aliases": ["anaphylactic reaction"],
+    "category": "Immunology",
+    "definition": "Rapid, severe systemic IgE-mediated (type I) allergic reaction causing airway edema, bronchospasm, urticaria, and distributive shock.",
+    "keyFact": "First-line treatment is immediate intramuscular epinephrine into the mid-outer thigh.",
+    "related": ["Hypersensitivity", "Shock", "Asthma"]
+  },
+  {
+    "term": "Necrosis",
+    "aliases": ["necrotic", "coagulative necrosis", "liquefactive necrosis", "caseous necrosis"],
+    "category": "Pathology",
+    "definition": "Unregulated cell death from severe injury characterized by cell swelling, membrane rupture, and leakage of contents triggering inflammation.",
+    "keyFact": "Coagulative = most solid organs; liquefactive = brain/abscess; caseous = tuberculosis granulomas.",
+    "related": ["Apoptosis", "Ischemia", "Infarction", "Inflammation"]
+  },
+  {
+    "term": "Apoptosis",
+    "aliases": ["apoptotic", "programmed cell death"],
+    "category": "Pathology",
+    "definition": "ATP-dependent programmed cell death mediated by caspases, characterized by cell shrinkage, chromatin condensation, and no inflammation.",
+    "keyFact": "Intrinsic pathway uses mitochondrial cytochrome c and BCL-2; extrinsic uses Fas/TNF death receptors.",
+    "related": ["Necrosis", "Dysplasia", "Metaplasia"]
+  },
+  {
+    "term": "Atrophy",
+    "aliases": ["atrophic"],
+    "category": "Pathology",
+    "definition": "Reversible decrease in cell size and organ mass due to reduced demand, denervation, ischemia, aging, or nutrient loss.",
+    "related": ["Hypertrophy", "Hyperplasia", "Metaplasia"]
+  },
+  {
+    "term": "Hypertrophy",
+    "aliases": ["hypertrophic", "LVH"],
+    "category": "Pathology",
+    "definition": "Increase in individual cell size (not cell number) resulting in increased organ mass, typically in non-dividing cells like cardiac or skeletal myocytes.",
+    "keyFact": "Driven by mechanical stress and growth factors (e.g., chronic hypertension causing concentric LVH).",
+    "etymology": "hyper- (excess) + -trophy (nourishment/growth)",
+    "related": ["Hyperplasia", "Atrophy", "Afterload", "Hypertension"]
+  },
+  {
+    "term": "Hyperplasia",
+    "aliases": ["hyperplastic", "BPH"],
+    "category": "Pathology",
+    "definition": "Controlled increase in the number of cells in a tissue capable of dividing, often triggered by hormonal stimulation or injury.",
+    "etymology": "hyper- (excess) + -plasia (formation)",
+    "related": ["Hypertrophy", "Metaplasia", "Dysplasia"]
+  },
+  {
+    "term": "Metaplasia",
+    "aliases": ["metaplastic", "Barrett esophagus"],
+    "category": "Pathology",
+    "definition": "Reversible replacement of one mature differentiated cell type by another better suited to withstand chronic stress.",
+    "keyFact": "Classic example: Barrett esophagus (stratified squamous → non-ciliated columnar epithelium with goblet cells).",
+    "etymology": "meta- (change) + -plasia (formation)",
+    "related": ["Dysplasia", "Hyperplasia", "Apoptosis"]
+  },
+  {
+    "term": "Dysplasia",
+    "aliases": ["dysplastic", "carcinoma in situ"],
+    "category": "Pathology",
+    "definition": "Disordered, premalignant epithelial proliferation showing loss of uniformity, nuclear pleomorphism, and architectural disarray without breaching the basement membrane.",
+    "etymology": "dys- (abnormal) + -plasia (formation)",
+    "related": ["Metaplasia", "Hyperplasia", "Neoplasia"]
+  },
+  {
+    "term": "Neoplasia",
+    "aliases": ["neoplasm", "malignancy", "carcinoma", "sarcoma"],
+    "category": "Oncology",
+    "definition": "Autonomous, clonal cellular growth persisting even after the inciting stimulus is removed; malignant neoplasms invade basement membranes and metastasize.",
+    "etymology": "neo- (new) + -plasia (formation)",
+    "related": ["Dysplasia", "Apoptosis", "Metastasis"]
+  },
+  {
+    "term": "Metastasis",
+    "aliases": ["metastatic", "metastases"],
+    "category": "Oncology",
+    "definition": "Spread of malignant tumor cells from a primary site to distant organs via lymphatics, bloodstream, or body cavities.",
+    "keyFact": "Most reliable criterion distinguishing malignant from benign neoplasms; carcinomas typically spread lymphatically first, sarcomas hematogenously.",
+    "related": ["Neoplasia", "Dysplasia"]
+  },
+  {
+    "term": "Edema",
+    "aliases": ["oedema", "pulmonary edema", "pitting edema"],
+    "category": "Pathology",
+    "definition": "Excess fluid accumulation in the interstitial space or serous cavities driven by Starling forces.",
+    "keyFact": "Causes: increased hydrostatic pressure (HF), reduced oncotic pressure (hypoalbuminemia), lymphatic obstruction, or increased capillary permeability (inflammation).",
+    "related": ["Heart Failure", "Nephrotic Syndrome", "Inflammation", "ARDS"]
+  },
+  {
+    "term": "Hepatomegaly",
+    "aliases": ["enlarged liver"],
+    "category": "GI",
+    "definition": "Abnormal enlargement of the liver beyond normal costal margins, seen in heart failure congestion, steatosis, hepatitis, or infiltration.",
+    "etymology": "hepat- (liver) + -megaly (enlargement)",
+    "related": ["Cirrhosis", "Jaundice", "Heart Failure"]
+  },
+  {
+    "term": "Cirrhosis",
+    "aliases": ["hepatic cirrhosis", "end-stage liver disease"],
+    "category": "GI",
+    "definition": "Diffuse irreversible hepatic fibrosis with regenerative nodules disrupting normal lobular architecture and causing portal hypertension.",
+    "keyFact": "Complications: varices, ascites, hepatic encephalopathy, coagulopathy, and hepatocellular carcinoma.",
+    "related": ["Portal Hypertension", "Jaundice", "Hepatomegaly", "Edema"]
+  },
+  {
+    "term": "Portal Hypertension",
+    "aliases": ["ascites", "esophageal varices"],
+    "category": "GI",
+    "definition": "Elevated pressure within the portal venous system (>5–10 mmHg gradient), most commonly secondary to cirrhosis.",
+    "keyFact": "Classic portosystemic shunts: esophageal varices, caput medusae, and hemorrhoids.",
+    "related": ["Cirrhosis", "Hepatomegaly", "Hypertension"]
+  },
+  {
+    "term": "Jaundice",
+    "aliases": ["icterus", "hyperbilirubinemia"],
+    "category": "GI",
+    "definition": "Yellowish discoloration of sclerae and skin from elevated serum bilirubin (>2.5–3 mg/dL).",
+    "keyFact": "Unconjugated bilirubin rises in hemolysis/Gilbert; conjugated rises in biliary obstruction/cholestasis.",
+    "related": ["Cirrhosis", "Hepatomegaly", "Anemia"]
+  },
+  {
+    "term": "Osmosis",
+    "aliases": ["osmotic", "oncotic pressure", "tonicity"],
+    "category": "Physiology",
+    "definition": "Passive net movement of water across a semipermeable membrane toward the compartment with higher solute concentration.",
+    "related": ["Edema", "Hyponatremia", "Hypernatremia"]
+  },
+  {
+    "term": "Pharmacokinetics",
+    "aliases": ["PK", "ADME", "half-life", "bioavailability"],
+    "category": "Pharmacology",
+    "definition": "What the body does to a drug: Absorption, Distribution, Metabolism, and Excretion determining plasma concentration over time.",
+    "keyFact": "Loading dose depends on volume of distribution (Vd); maintenance dose depends on clearance (CL).",
+    "related": ["Pharmacodynamics", "First-Pass Effect"]
+  },
+  {
+    "term": "Pharmacodynamics",
+    "aliases": ["PD", "potency", "efficacy", "EC50"],
+    "category": "Pharmacology",
+    "definition": "What a drug does to the body: receptor binding, dose–response relationships, potency (EC50), and maximal efficacy (Emax).",
+    "keyFact": "Competitive antagonists shift curves right (higher EC50, same Emax); noncompetitive lower Emax.",
+    "related": ["Pharmacokinetics", "Agonist", "Antagonist"]
+  },
+  {
+    "term": "First-Pass Effect",
+    "aliases": ["first-pass metabolism", "presystemic elimination"],
+    "category": "Pharmacology",
+    "definition": "Hepatic or gut-wall metabolism of an orally administered drug before it reaches the systemic circulation, lowering oral bioavailability.",
+    "related": ["Pharmacokinetics"]
+  },
+  {
+    "term": "NSAID",
+    "aliases": ["NSAIDs", "ibuprofen", "naproxen", "aspirin", "COX inhibitor"],
+    "category": "Pharmacology",
+    "definition": "Nonsteroidal anti-inflammatory drugs that inhibit COX-1/COX-2 enzymes, reducing prostaglandin synthesis for analgesic, antipyretic, and anti-inflammatory effects.",
+    "keyFact": "Adverse effects: GI ulcers (loss of COX-1 mucosal protection), AKI (afferent arteriolar constriction), and increased CV risk.",
+    "related": ["AKI", "Inflammation"]
+  },
+  {
+    "term": "ACE Inhibitor",
+    "aliases": ["ACEi", "ACE inhibitors", "lisinopril", "enalapril", "captopril"],
+    "category": "Pharmacology",
+    "definition": "Blocks angiotensin-converting enzyme, decreasing angiotensin II and aldosterone while raising bradykinin to lower blood pressure and protect kidneys.",
+    "keyFact": "Side effects: CAPTOPRIL — Cough, Angioedema, Potassium high, Teratogen, Orthostasis, Renal efferent dilation.",
+    "related": ["ARB", "Hypertension", "Heart Failure", "Hyperkalemia"]
+  },
+  {
+    "term": "ARB",
+    "aliases": ["angiotensin receptor blocker", "losartan", "valsartan"],
+    "category": "Pharmacology",
+    "definition": "Selectively blocks AT1 angiotensin II receptors, lowering blood pressure and afterload without elevating bradykinin.",
+    "keyFact": "Preferred alternative when patients develop dry cough on an ACE inhibitor.",
+    "related": ["ACE Inhibitor", "Hypertension", "Heart Failure", "Hyperkalemia"]
+  },
+  {
+    "term": "Beta-Blocker",
+    "aliases": ["beta blocker", "metoprolol", "propranolol", "carvedilol", "atenolol"],
+    "category": "Pharmacology",
+    "definition": "Competitive antagonist of β-adrenergic receptors reducing heart rate, contractility, myocardial O2 demand, and renin release.",
+    "keyFact": "Carvedilol, metoprolol succinate, and bisoprolol reduce mortality in HFrEF.",
+    "related": ["Heart Failure", "Hypertension", "Bradycardia", "Angina"]
+  },
+  {
+    "term": "SSRI",
+    "aliases": ["SSRIs", "fluoxetine", "sertraline", "escitalopram"],
+    "category": "Pharmacology",
+    "definition": "Selective serotonin reuptake inhibitor increasing synaptic serotonin availability; first-line pharmacotherapy for depression and anxiety disorders.",
+    "keyFact": "Avoid combining with MAOIs or tramadol due to risk of serotonin syndrome (hyperreflexia, clonus, hyperthermia).",
+    "related": ["Pharmacodynamics"]
+  },
+  {
+    "term": "PPI",
+    "aliases": ["PPIs", "proton pump inhibitor", "omeprazole", "pantoprazole"],
+    "category": "Pharmacology",
+    "definition": "Irreversibly inhibits gastric parietal cell H+/K+-ATPase to profoundly suppress gastric acid secretion.",
+    "keyFact": "Long-term use associated with hypomagnesemia, B12 malabsorption, and C. difficile risk.",
+    "related": ["Pharmacokinetics"]
+  },
+  {
+    "term": "Sensitivity",
+    "aliases": ["SNNOUT", "true positive rate"],
+    "category": "Biostatistics",
+    "definition": "Probability that a diagnostic test correctly identifies individuals who have the disease: TP / (TP + FN).",
+    "keyFact": "SNNOUT: highly Sensitive test with a Negative result rules OUT disease.",
+    "related": ["Specificity", "PPV", "NPV"]
+  },
+  {
+    "term": "Specificity",
+    "aliases": ["SPPIN", "true negative rate"],
+    "category": "Biostatistics",
+    "definition": "Probability that a diagnostic test correctly identifies individuals without the disease: TN / (TN + FP).",
+    "keyFact": "SPPIN: highly Specific test with a Positive result rules IN disease.",
+    "related": ["Sensitivity", "PPV", "NPV"]
+  },
+  {
+    "term": "PPV",
+    "aliases": ["positive predictive value"],
+    "category": "Biostatistics",
+    "definition": "Probability that a patient with a positive test actually has the disease: TP / (TP + FP).",
+    "keyFact": "Increases with higher disease prevalence.",
+    "related": ["NPV", "Sensitivity", "Specificity"]
+  },
+  {
+    "term": "NPV",
+    "aliases": ["negative predictive value"],
+    "category": "Biostatistics",
+    "definition": "Probability that a patient with a negative test is truly disease-free: TN / (TN + FN).",
+    "keyFact": "Increases when disease prevalence decreases.",
+    "related": ["PPV", "Sensitivity", "Specificity"]
+  },
+  {
+    "term": "Odds Ratio",
+    "aliases": ["OR"],
+    "category": "Biostatistics",
+    "definition": "Ratio of the odds of exposure in cases to the odds of exposure in controls, primarily used in case–control studies.",
+    "keyFact": "Approximates relative risk (RR) when the disease is rare (<10%).",
+    "related": ["Relative Risk", "Sensitivity"]
+  },
+  {
+    "term": "Relative Risk",
+    "aliases": ["RR", "risk ratio"],
+    "category": "Biostatistics",
+    "definition": "Ratio of disease incidence in the exposed group to incidence in the unexposed group, used in cohort studies and RCTs.",
+    "related": ["Odds Ratio", "PPV"]
+  },
+  {
+    "term": "Homeostasis",
+    "aliases": ["homeostatic"],
+    "category": "Physiology",
+    "definition": "Dynamic maintenance of a stable internal physiologic environment (temperature, pH, osmolarity, electrolytes) largely via negative feedback loops.",
+    "related": ["Osmosis", "Acidosis", "Hypoxia"]
+  },
+  {
+    "term": "Agonist",
+    "aliases": ["partial agonist", "full agonist"],
+    "category": "Pharmacology",
+    "definition": "Ligand that binds a receptor and activates it to produce a biological response.",
+    "related": ["Antagonist", "Pharmacodynamics"]
+  },
+  {
+    "term": "Antagonist",
+    "aliases": ["competitive antagonist", "noncompetitive antagonist"],
+    "category": "Pharmacology",
+    "definition": "Ligand that binds a receptor without activating it, blocking or dampening the effect of endogenous ligands or agonists.",
+    "related": ["Agonist", "Pharmacodynamics"]
+  },
+  {
+    "term": "Bradykinesia",
+    "aliases": ["akinesia"],
+    "category": "Neurology",
+    "definition": "Abnormal slowness in initiating and executing voluntary movements, a core diagnostic feature of parkinsonism.",
+    "etymology": "brady- (slow) + kines- (movement) + -ia",
+    "related": ["Parkinson Disease"]
+  },
+  {
+    "term": "Dopamine",
+    "aliases": ["DA"],
+    "category": "Neurology",
+    "definition": "Catecholamine neurotransmitter involved in motor control (nigrostriatal), reward (mesolimbic), cognition, and inhibiting prolactin release.",
+    "related": ["Parkinson Disease"]
+  },
+  {
+    "term": "Optic Neuritis",
+    "aliases": ["papillitis"],
+    "category": "Neurology",
+    "definition": "Acute inflammatory demyelination of the optic nerve presenting with unilateral painful vision loss and a relative afferent pupillary defect (RAPD).",
+    "keyFact": "Strongly associated with multiple sclerosis.",
+    "related": ["Multiple Sclerosis", "Demyelination"]
+  },
+  {
+    "term": "Hypercalcemia",
+    "aliases": ["high calcium"],
+    "category": "Endocrine",
+    "definition": "Elevated serum calcium (>10.5 mg/dL), most commonly from primary hyperparathyroidism or malignancy.",
+    "keyFact": "Stones (renal), bones (pain), groans (GI), psychiatric overtones; shortens QT interval.",
+    "etymology": "hyper- (high) + calc- (calcium) + -emia (blood)",
+    "related": ["Hypocalcemia", "ECG"]
+  },
+  {
+    "term": "Hypocalcemia",
+    "aliases": ["low calcium"],
+    "category": "Endocrine",
+    "definition": "Low serum calcium (<8.5 mg/dL) increasing neuronal excitability and causing tetany, paresthesias, Chvostek/Trousseau signs, and prolonged QT interval.",
+    "etymology": "hypo- (low) + calc- (calcium) + -emia (blood)",
+    "related": ["Hypercalcemia", "ECG", "Seizure"]
+  },
+  {
+    "term": "Osteoporosis",
+    "aliases": ["osteopenia"],
+    "category": "Endocrine",
+    "definition": "Progressive loss of trabecular and cortical bone mineral density (T-score ≤ −2.5) increasing fragility fracture risk.",
+    "etymology": "osteo- (bone) + por- (pore) + -osis",
+    "related": ["Cushing Syndrome", "Hypercalcemia"]
+  },
+  {
+    "term": "Vasculitis",
+    "aliases": ["angiitis"],
+    "category": "Pathology",
+    "definition": "Inflammation and fibrinoid necrosis of blood vessel walls classified by vessel size (large, medium, small), risking downstream ischemia.",
+    "etymology": "vascul- (vessel) + -itis (inflammation)",
+    "related": ["Ischemia", "Inflammation", "Autoimmunity"]
+  },
+  {
+    "term": "Hemolysis",
+    "aliases": ["hemolytic anemia"],
+    "category": "Hematology",
+    "definition": "Premature destruction of erythrocytes (intravascular or extravascular) characterized by elevated reticulocytes, LDH, and indirect bilirubin with low haptoglobin.",
+    "etymology": "hemo- (blood) + -lysis (breakdown)",
+    "related": ["Anemia", "Jaundice", "Hemoglobin"]
+  },
+  {
+    "term": "Coagulopathy",
+    "aliases": ["bleeding disorder"],
+    "category": "Hematology",
+    "definition": "Impaired ability of blood to form stable fibrin clots, resulting in prolonged or excessive bleeding (deep tissue/joints vs mucocutaneous).",
+    "etymology": "coagul- (clot) + -pathy (disease)",
+    "related": ["DIC", "Cirrhosis", "Thrombocytopenia"]
+  },
+  {
+    "term": "Cholecystitis",
+    "aliases": ["acute cholecystitis"],
+    "category": "GI",
+    "definition": "Inflammation of the gallbladder, usually caused by gallstone obstruction of the cystic duct, presenting with RUQ pain, fever, and Murphy sign.",
+    "etymology": "chole- (bile) + cyst- (sac) + -itis (inflammation)",
+    "related": ["Jaundice", "Inflammation"]
+  },
+  {
+    "term": "Pancreatitis",
+    "aliases": ["acute pancreatitis"],
+    "category": "GI",
+    "definition": "Premature intracellular activation of pancreatic enzymes causing autodigestion, epigastric pain radiating to the back, and elevated lipase.",
+    "keyFact": "Most common causes: gallstones and alcohol (I GET SMASHED).",
+    "etymology": "pancreat- (pancreas) + -itis (inflammation)",
+    "related": ["Inflammation", "Hypocalcemia", "Shock"]
+  },
+  {
+    "term": "Appendicitis",
+    "aliases": ["acute appendicitis"],
+    "category": "GI",
+    "definition": "Acute luminal obstruction and inflammation of the vermiform appendix causing periumbilical pain migrating to McBurney point (RLQ).",
+    "etymology": "appendic- (appendix) + -itis (inflammation)",
+    "related": ["Inflammation", "Leukocytosis", "Sepsis"]
+  },
+  {
+    "term": "Splenomegaly",
+    "aliases": ["enlarged spleen"],
+    "category": "Hematology",
+    "definition": "Enlargement of the spleen from portal hypertension, hematologic malignancy, hemolytic anemia, or systemic infection.",
+    "etymology": "splen- (spleen) + -megaly (enlargement)",
+    "related": ["Portal Hypertension", "Hemolysis", "Thrombocytopenia"]
+  },
+  {
+    "term": "Ascites",
+    "aliases": ["peritoneal fluid"],
+    "category": "GI",
+    "definition": "Pathologic accumulation of free fluid in the peritoneal cavity; SAAG ≥1.1 g/dL indicates portal hypertension.",
+    "related": ["Portal Hypertension", "Cirrhosis", "Edema"]
+  },
+  {
+    "term": "Hematuria",
+    "aliases": ["gross hematuria", "microscopic hematuria"],
+    "category": "Renal",
+    "definition": "Presence of red blood cells in the urine originating from glomerular, renal tubular, or lower urinary tract sources.",
+    "etymology": "hemat- (blood) + -uria (urine)",
+    "related": ["Nephritic Syndrome", "AKI"]
+  },
+  {
+    "term": "Proteinuria",
+    "aliases": ["albuminuria"],
+    "category": "Renal",
+    "definition": "Excess excretion of protein in urine (>150 mg/day), indicating glomerular barrier damage or impaired tubular reabsorption.",
+    "etymology": "protein + -uria (urine)",
+    "related": ["Nephrotic Syndrome", "CKD", "Diabetes Mellitus"]
+  },
+  {
+    "term": "Rhabdomyolysis",
+    "aliases": ["rhabdo"],
+    "category": "Renal",
+    "definition": "Rapid breakdown of skeletal muscle releasing myoglobin, creatine kinase, and potassium, risking acute tubular necrosis and hyperkalemia.",
+    "keyFact": "Classic triad: myalgia, weakness, and dark tea-colored urine (dipstick positive for blood with few RBCs on microscopy).",
+    "etymology": "rhabdo- (rod/striated) + myo- (muscle) + -lysis (breakdown)",
+    "related": ["AKI", "Hyperkalemia"]
+  },
+  {
+    "term": "Endocarditis",
+    "aliases": ["infective endocarditis", "IE"],
+    "category": "Cardiology",
+    "definition": "Microbial infection of the endocardium or heart valves producing friable vegetations, fever, new murmurs, and septic emboli.",
+    "keyFact": "FROM JANE: Fever, Roth spots, Osler nodes, Murmur, Janeway lesions, Anemia, Nail-bed splinter hemorrhages, Emboli.",
+    "etymology": "endo- (within) + cardi- (heart) + -itis (inflammation)",
+    "related": ["Embolism", "Sepsis", "Anemia"]
+  },
+  {
+    "term": "Vasodilation",
+    "aliases": ["vasodilatation"],
+    "category": "Physiology",
+    "definition": "Widening of blood vessel diameter through vascular smooth muscle relaxation, reducing systemic vascular resistance and blood pressure.",
+    "related": ["Afterload", "Shock", "Inflammation"]
+  },
+  {
+    "term": "Vasoconstriction",
+    "aliases": ["vasospasm"],
+    "category": "Physiology",
+    "definition": "Narrowing of blood vessel lumen via smooth muscle contraction, elevating local resistance and arterial blood pressure.",
+    "related": ["Afterload", "Hypertension", "Ischemia"]
+  }
+]

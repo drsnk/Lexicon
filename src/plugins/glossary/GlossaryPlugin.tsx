@@ -1,6 +1,12 @@
 import React, { useEffect, useMemo, useState } from 'react';
-import { BookA, Check, Copy, Loader2, Search, X } from 'lucide-react';
+import { BookA, Check, Copy, Loader2, Search, Trash2, X } from 'lucide-react';
 import { getPageTextsByDoc, getStudyPageInfo } from '../../db/schema';
+import {
+  getSavedGlossaryItems,
+  removeSavedGlossaryItem,
+  subscribeSavedGlossary,
+  type SavedGlossaryItem,
+} from '../../utils/savedGlossary';
 import type { PluginComponentProps } from '../types';
 import {
   extractGlossaryFromPages,
@@ -8,15 +14,20 @@ import {
   type GlossaryEntry,
 } from './extractor';
 
-type FilterKind = 'all' | 'acronym' | 'definition';
+type FilterKind = 'all' | 'saved' | 'acronym' | 'definition';
 
 const GlossaryPlugin: React.FC<PluginComponentProps> = ({ ctx, onClose }) => {
   const doc = ctx.activeDoc;
   const [entries, setEntries] = useState<GlossaryEntry[]>([]);
+  const [savedItems, setSavedItems] = useState<SavedGlossaryItem[]>(() => getSavedGlossaryItems());
   const [loading, setLoading] = useState(false);
   const [filter, setFilter] = useState<FilterKind>('all');
   const [query, setQuery] = useState('');
   const [copied, setCopied] = useState(false);
+
+  useEffect(() => {
+    return subscribeSavedGlossary(() => setSavedItems(getSavedGlossaryItems()));
+  }, []);
 
   useEffect(() => {
     let cancelled = false;
@@ -42,30 +53,53 @@ const GlossaryPlugin: React.FC<PluginComponentProps> = ({ ctx, onClose }) => {
     };
   }, [doc]);
 
-  const filtered = useMemo(() => {
+  const filteredSaved = useMemo(() => {
+    if (filter !== 'all' && filter !== 'saved') return [];
+    const q = query.trim().toLowerCase();
+    return savedItems.filter((item) => {
+      if (!q) return true;
+      return (
+        item.term.toLowerCase().includes(q) ||
+        item.definition.toLowerCase().includes(q) ||
+        item.category.toLowerCase().includes(q)
+      );
+    });
+  }, [savedItems, filter, query]);
+
+  const filteredExtracted = useMemo(() => {
+    if (filter === 'saved') return [];
     const q = query.trim().toLowerCase();
     return entries.filter((item) => {
       if (filter !== 'all' && item.kind !== filter) return false;
       if (!q) return true;
-      return (
-        item.term.toLowerCase().includes(q) || item.detail.toLowerCase().includes(q)
-      );
+      return item.term.toLowerCase().includes(q) || item.detail.toLowerCase().includes(q);
     });
   }, [entries, filter, query]);
 
-  const acrCount = useMemo(
-    () => entries.filter((e) => e.kind === 'acronym').length,
-    [entries]
-  );
-  const defCount = useMemo(
-    () => entries.filter((e) => e.kind === 'definition').length,
-    [entries]
-  );
+  const acrCount = useMemo(() => entries.filter((e) => e.kind === 'acronym').length, [entries]);
+  const defCount = useMemo(() => entries.filter((e) => e.kind === 'definition').length, [entries]);
+  const totalVisible = filteredSaved.length + filteredExtracted.length;
 
   const handleCopy = async () => {
-    if (!doc || filtered.length === 0) return;
+    if (totalVisible === 0) return;
+    const parts: string[] = [];
+    if (filteredSaved.length > 0) {
+      parts.push(
+        [
+          '## Saved Terms',
+          '',
+          ...filteredSaved.map(
+            (s) =>
+              `- **${s.term}** (${s.category}): ${s.definition}${s.keyFact ? ` — *${s.keyFact}*` : ''}`
+          ),
+        ].join('\n')
+      );
+    }
+    if (doc && filteredExtracted.length > 0) {
+      parts.push(glossaryToMarkdown(doc.title, filteredExtracted));
+    }
     try {
-      await navigator.clipboard.writeText(glossaryToMarkdown(doc.title, filtered));
+      await navigator.clipboard.writeText(parts.join('\n\n'));
       setCopied(true);
       setTimeout(() => setCopied(false), 1500);
     } catch {
@@ -73,12 +107,12 @@ const GlossaryPlugin: React.FC<PluginComponentProps> = ({ ctx, onClose }) => {
     }
   };
 
-  if (!doc) {
+  if (!doc && savedItems.length === 0) {
     return (
       <div className="p-4 flex items-center justify-between text-xs text-metro-muted">
         <span className="flex items-center gap-2">
           <BookA className="w-4 h-4 opacity-50" />
-          Open a PDF to build its glossary
+          Open a PDF or save dictionary terms to build a glossary
         </span>
         <button
           type="button"
@@ -97,7 +131,7 @@ const GlossaryPlugin: React.FC<PluginComponentProps> = ({ ctx, onClose }) => {
       <div className="h-10 px-3 border-b border-metro-border bg-metro-bg flex items-center justify-between gap-2 shrink-0">
         <span className="flex items-center gap-1.5 text-xs font-semibold text-metro-ink truncate">
           <BookA className="w-3.5 h-3.5 text-metro-accent shrink-0" />
-          <span className="truncate">Glossary — {doc.title}</span>
+          <span className="truncate">Glossary{doc ? ` — ${doc.title}` : ''}</span>
         </span>
         <button
           type="button"
@@ -125,7 +159,7 @@ const GlossaryPlugin: React.FC<PluginComponentProps> = ({ ctx, onClose }) => {
           </div>
           <button
             type="button"
-            disabled={filtered.length === 0}
+            disabled={totalVisible === 0}
             onClick={handleCopy}
             className="h-7 px-2.5 border border-metro-border bg-metro-bg hover:border-metro-accent text-xs font-medium text-metro-ink rounded-[2px] flex items-center gap-1.5 cursor-pointer disabled:opacity-40 shrink-0"
           >
@@ -138,10 +172,11 @@ const GlossaryPlugin: React.FC<PluginComponentProps> = ({ ctx, onClose }) => {
           </button>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1 flex-wrap">
           {(
             [
-              ['all', `All (${entries.length})`],
+              ['all', `All (${savedItems.length + entries.length})`],
+              ['saved', `Saved (${savedItems.length})`],
               ['acronym', `Acronyms (${acrCount})`],
               ['definition', `Definitions (${defCount})`],
             ] as Array<[FilterKind, string]>
@@ -165,57 +200,118 @@ const GlossaryPlugin: React.FC<PluginComponentProps> = ({ ctx, onClose }) => {
 
       {/* Results list */}
       <div className="flex-1 overflow-y-auto divide-y divide-metro-border/70 bg-metro-bg min-h-[160px]">
-        {loading ? (
+        {loading && filter !== 'saved' ? (
           <div className="py-10 flex items-center justify-center text-metro-muted">
             <Loader2 className="w-4 h-4 animate-spin text-metro-accent" />
           </div>
-        ) : filtered.length === 0 ? (
+        ) : totalVisible === 0 ? (
           <div className="py-10 px-4 text-center text-xs text-metro-muted">
-            {entries.length === 0
-              ? 'No acronyms or definitions found in indexed pages yet.'
+            {filter === 'saved'
+              ? 'Save terms from the Local Dictionary popover to collect them here.'
+              : entries.length === 0 && savedItems.length === 0
+              ? 'No acronyms, definitions, or saved terms yet.'
               : 'No matching terms.'}
           </div>
         ) : (
-          filtered.map((entry) => {
-            const pLabel = getStudyPageInfo(doc, entry.firstPage).label;
-            return (
-              <div
-                key={entry.key}
-                className="px-3 py-2 flex items-start justify-between gap-2.5 hover:bg-metro-surface"
-              >
-                <div className="min-w-0 space-y-0.5">
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <span className="text-xs font-semibold text-metro-ink font-mono">
-                      {entry.term}
-                    </span>
-                    <span className="text-[9px] font-mono uppercase px-1 border border-metro-border text-metro-muted rounded-[1px]">
-                      {entry.kind === 'acronym' ? `${entry.count}×` : 'def'}
-                    </span>
-                  </div>
-                  {entry.detail && (
-                    <p className="text-[11px] text-metro-muted leading-snug">
-                      {entry.detail}
-                    </p>
-                  )}
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    ctx.jumpToTarget({
-                      docId: doc.id,
-                      page: entry.firstPage,
-                      flash: true,
-                    });
-                    onClose();
-                  }}
-                  title={`Jump to page ${pLabel}`}
-                  className="min-w-7 h-5 px-1.5 border border-metro-accent bg-metro-accent-soft text-metro-accent text-[10px] font-mono font-semibold tabular-nums rounded-[2px] shrink-0 cursor-pointer"
+          <>
+            {filteredSaved.map((item) => {
+              const targetDoc = item.docId
+                ? ctx.documents.find((d) => d.id === item.docId)
+                : null;
+              const pLabel =
+                targetDoc && item.page ? getStudyPageInfo(targetDoc, item.page).label : null;
+              return (
+                <div
+                  key={`saved:${item.key}`}
+                  className="px-3 py-2 flex items-start justify-between gap-2.5 hover:bg-metro-surface"
                 >
-                  p.{pLabel}
-                </button>
-              </div>
-            );
-          })
+                  <div className="min-w-0 space-y-0.5 flex-1">
+                    <div className="flex items-center gap-1.5 flex-wrap">
+                      <span className="text-xs font-semibold text-metro-ink">
+                        {item.term}
+                      </span>
+                      <span className="text-[9px] font-mono uppercase px-1 border border-metro-accent/60 bg-metro-accent-soft text-metro-accent rounded-[1px]">
+                        {item.category}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-metro-muted leading-snug">
+                      {item.definition}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    {targetDoc && item.page && pLabel && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          ctx.jumpToTarget({
+                            docId: targetDoc.id,
+                            page: item.page!,
+                            flash: true,
+                          });
+                          onClose();
+                        }}
+                        title={`Jump to ${targetDoc.title} p.${pLabel}`}
+                        className="min-w-7 h-5 px-1.5 border border-metro-accent bg-metro-accent-soft text-metro-accent text-[10px] font-mono font-semibold tabular-nums rounded-[2px] cursor-pointer"
+                      >
+                        p.{pLabel}
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => removeSavedGlossaryItem(item.key)}
+                      title="Remove saved term"
+                      aria-label={`Remove ${item.term} from glossary`}
+                      className="h-5 w-5 flex items-center justify-center rounded-[2px] text-metro-muted hover:text-metro-danger cursor-pointer"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                </div>
+              );
+            })}
+
+            {doc &&
+              filteredExtracted.map((entry) => {
+                const pLabel = getStudyPageInfo(doc, entry.firstPage).label;
+                return (
+                  <div
+                    key={entry.key}
+                    className="px-3 py-2 flex items-start justify-between gap-2.5 hover:bg-metro-surface"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-semibold text-metro-ink font-mono">
+                          {entry.term}
+                        </span>
+                        <span className="text-[9px] font-mono uppercase px-1 border border-metro-border text-metro-muted rounded-[1px]">
+                          {entry.kind === 'acronym' ? `${entry.count}×` : 'def'}
+                        </span>
+                      </div>
+                      {entry.detail && (
+                        <p className="text-[11px] text-metro-muted leading-snug">
+                          {entry.detail}
+                        </p>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        ctx.jumpToTarget({
+                          docId: doc.id,
+                          page: entry.firstPage,
+                          flash: true,
+                        });
+                        onClose();
+                      }}
+                      title={`Jump to page ${pLabel}`}
+                      className="min-w-7 h-5 px-1.5 border border-metro-accent bg-metro-accent-soft text-metro-accent text-[10px] font-mono font-semibold tabular-nums rounded-[2px] shrink-0 cursor-pointer"
+                    >
+                      p.{pLabel}
+                    </button>
+                  </div>
+                );
+              })}
+          </>
         )}
       </div>
     </div>

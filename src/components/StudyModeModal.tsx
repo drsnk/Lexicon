@@ -24,7 +24,18 @@ import {
   Clock,
   Sparkles,
   BookOpen,
+  PauseCircle,
 } from 'lucide-react';
+import {
+  buryCardForToday,
+  filterCardsByPageRange,
+  isCardHiddenFromStudy,
+  loadCardStatusStore,
+  toggleSuspendCard,
+} from '../features/study/cardStatus';
+import { TermLookupText } from '../features/study/TermLookupText';
+import { MedicalLookupPopover } from './MedicalLookupPopover';
+import type { MedicalLookupResult } from '../utils/medicalLookup';
 import {
   DEFAULT_SHORTCUTS,
   formatIntervalLabel,
@@ -127,6 +138,12 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
   const [revealedMasks, setRevealedMasks] = useState<Set<number>>(new Set());
   const [revealedClozes, setRevealedClozes] = useState<Set<number>>(new Set());
   const [peekOtherMasks, setPeekOtherMasks] = useState(false);
+  const [pageFrom, setPageFrom] = useState('');
+  const [pageTo, setPageTo] = useState('');
+  const [cardStatusStore, setCardStatusStore] = useState(() => loadCardStatusStore());
+  const [studyLookup, setStudyLookup] = useState<{ res: MedicalLookupResult; word: string } | null>(
+    null
+  );
 
   const docMap = useMemo(() => {
     const m = new Map<string, LexiconDocument>();
@@ -218,7 +235,8 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
 
   const matchingCards = useMemo(() => {
     const now = Date.now();
-    return cards.filter((c) => {
+    const base = cards.filter((c) => {
+      if (isCardHiddenFromStudy(c.id, cardStatusStore)) return false;
       if (selectedDocIds.size === 0 || !selectedDocIds.has(c.docId)) return false;
       if (!cardMatchesDeckFilter(c, subDeckFilter)) return false;
       if (!selectedTypes.has('all')) {
@@ -236,15 +254,22 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
       if (scope === 'new' && c.repetitions > 0) return false;
       return true;
     });
+    const minP = parseInt(pageFrom, 10);
+    const maxP = parseInt(pageTo, 10);
+    return filterCardsByPageRange(
+      base,
+      Number.isFinite(minP) && minP > 0 ? minP : null,
+      Number.isFinite(maxP) && maxP > 0 ? maxP : null
+    );
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cards, selectedDocIds, subDeckFilter, selectedTypes, tagFilter, scope, shuffleNonce]);
+  }, [cards, cardStatusStore, selectedDocIds, subDeckFilter, selectedTypes, tagFilter, scope, pageFrom, pageTo, shuffleNonce]);
 
   // Rebuild session queue whenever filters or shuffleNonce change
   const filterSignature = useMemo(() => {
     const docsKey = Array.from(selectedDocIds).sort().join(',');
     const typesKey = Array.from(selectedTypes).sort().join(',');
-    return `${docsKey}|${subDeckFilter.toLowerCase()}|${typesKey}|${tagFilter.toLowerCase()}|${scope}|${shuffled ? 1 : 0}|${shuffleNonce}`;
-  }, [selectedDocIds, subDeckFilter, selectedTypes, tagFilter, scope, shuffled, shuffleNonce]);
+    return `${docsKey}|${subDeckFilter.toLowerCase()}|${typesKey}|${tagFilter.toLowerCase()}|${scope}|${pageFrom}|${pageTo}|${shuffled ? 1 : 0}|${shuffleNonce}`;
+  }, [selectedDocIds, subDeckFilter, selectedTypes, tagFilter, scope, pageFrom, pageTo, shuffled, shuffleNonce]);
 
   useEffect(() => {
     if (!open) return;
@@ -281,6 +306,7 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
     setRevealedMasks(new Set());
     setRevealedClozes(new Set());
     setPeekOtherMasks(false);
+    setStudyLookup(null);
   }, []);
 
   const handleRate = useCallback(
@@ -676,6 +702,41 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
               })}
             </div>
           )}
+          {/* Row 4: Page-range cram filter */}
+          <div className="flex items-center gap-1.5 text-[10px] font-mono text-metro-muted">
+            <span>Pages:</span>
+            <input
+              type="number"
+              min={1}
+              value={pageFrom}
+              onChange={(e) => setPageFrom(e.target.value)}
+              placeholder="from"
+              aria-label="Filter start page"
+              className="w-14 h-5 px-1.5 bg-metro-bg border border-metro-border rounded-[2px] text-metro-ink focus:outline-none focus:border-metro-accent"
+            />
+            <span>–</span>
+            <input
+              type="number"
+              min={1}
+              value={pageTo}
+              onChange={(e) => setPageTo(e.target.value)}
+              placeholder="to"
+              aria-label="Filter end page"
+              className="w-14 h-5 px-1.5 bg-metro-bg border border-metro-border rounded-[2px] text-metro-ink focus:outline-none focus:border-metro-accent"
+            />
+            {(pageFrom || pageTo) && (
+              <button
+                type="button"
+                onClick={() => {
+                  setPageFrom('');
+                  setPageTo('');
+                }}
+                className="text-metro-accent hover:underline cursor-pointer"
+              >
+                Reset
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -819,6 +880,32 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
                   <button
                     type="button"
                     onClick={() => {
+                      setCardStatusStore(buryCardForToday(activeCard.id));
+                      setSessionQueueIds((prev) => prev.filter((id) => id !== activeCard.id));
+                      resetReveal();
+                    }}
+                    title="Bury card for today"
+                    aria-label="Bury card for today"
+                    className="h-6 w-6 flex items-center justify-center text-metro-muted hover:text-metro-accent cursor-pointer"
+                  >
+                    <EyeOff className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCardStatusStore(toggleSuspendCard(activeCard.id));
+                      setSessionQueueIds((prev) => prev.filter((id) => id !== activeCard.id));
+                      resetReveal();
+                    }}
+                    title="Suspend card"
+                    aria-label="Suspend card"
+                    className="h-6 w-6 flex items-center justify-center text-metro-muted hover:text-metro-danger cursor-pointer"
+                  >
+                    <PauseCircle className="w-3 h-3" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
                       onEditCard(activeCard);
                       onClose();
                     }}
@@ -870,7 +957,10 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
                         }
                       />
                     ) : (
-                      activeCard.front
+                      <TermLookupText
+                        text={activeCard.front}
+                        onLookupTerm={(res, word) => setStudyLookup({ res, word })}
+                      />
                     )}
                   </div>
                 )}
@@ -940,7 +1030,10 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
                     )}
                     {activeCard.back.trim() && (
                       <div className="text-sm font-semibold text-metro-accent leading-relaxed whitespace-pre-wrap select-text text-center">
-                        {activeCard.back}
+                        <TermLookupText
+                          text={activeCard.back}
+                          onLookupTerm={(res, word) => setStudyLookup({ res, word })}
+                        />
                       </div>
                     )}
                     {activeCard.sourceQuote &&
@@ -950,6 +1043,15 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
                           “{activeCard.sourceQuote}”
                         </p>
                       )}
+                    {studyLookup && (
+                      <div className="max-w-md mx-auto border border-metro-border rounded-[2px] overflow-hidden">
+                        <MedicalLookupPopover
+                          initialResult={studyLookup.res}
+                          selectedQuery={studyLookup.word}
+                          onClose={() => setStudyLookup(null)}
+                        />
+                      </div>
+                    )}
                   </div>
                 )}
 

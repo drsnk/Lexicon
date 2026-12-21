@@ -23,6 +23,7 @@ interface SearchModalProps {
   open: boolean;
   documents: LexiconDocument[];
   activeDocId: string | null;
+  openDocIds?: string[];
   onClose: () => void;
   onJumpToResult: (target: {
     docId: string;
@@ -73,6 +74,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
   open,
   documents,
   activeDocId,
+  openDocIds,
   onClose,
   onJumpToResult,
 }) => {
@@ -153,6 +155,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
           query: trimmed,
           scope,
           activeDocId,
+          openDocIds,
           documents,
           caseSensitive,
           wholeWord,
@@ -167,10 +170,10 @@ export const SearchModal: React.FC<SearchModalProps> = ({
     }, 110);
 
     return () => window.clearTimeout(timer);
-  }, [open, query, scope, activeDocId, documents, caseSensitive, wholeWord]);
+  }, [open, query, scope, activeDocId, openDocIds, documents, caseSensitive, wholeWord]);
 
   const matchingDocOptions = useMemo(() => {
-    if (scope !== 'all') return [];
+    if (scope === 'current') return [];
     const map = new Map<string, { id: string; title: string; count: number }>();
     for (const r of response.results) {
       const existing = map.get(r.docId);
@@ -190,7 +193,7 @@ export const SearchModal: React.FC<SearchModalProps> = ({
   }, [docFilterId, matchingDocOptions]);
 
   const visibleResults = useMemo(() => {
-    if (scope !== 'all' || docFilterId === 'all') return response.results;
+    if (scope === 'current' || docFilterId === 'all') return response.results;
     return response.results.filter((r) => r.docId === docFilterId);
   }, [response.results, scope, docFilterId]);
 
@@ -418,6 +421,22 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                   {activeDoc ? activeDoc.title : 'Current'}
                 </span>
               </button>
+              {openDocIds && openDocIds.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => setScope('open')}
+                  title="Search open/split documents"
+                  aria-label="Search open documents"
+                  aria-pressed={scope === 'open'}
+                  className={`h-6 px-2 flex items-center gap-1 text-[11px] font-medium border-l border-metro-border cursor-pointer ${
+                    scope === 'open'
+                      ? 'bg-metro-ink text-metro-bg'
+                      : 'text-metro-muted hover:text-metro-ink'
+                  }`}
+                >
+                  <span>Open ({openDocIds.length})</span>
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => setScope('all')}
@@ -451,8 +470,8 @@ export const SearchModal: React.FC<SearchModalProps> = ({
           </div>
         </div>
 
-        {/* Dynamic Per-Document Filter Chips (only when searching All docs & >1 doc matches) */}
-        {scope === 'all' && matchingDocOptions.length > 1 && (
+        {/* Dynamic Per-Document Filter Chips (only when searching multi-doc & >1 doc matches) */}
+        {scope !== 'current' && matchingDocOptions.length > 1 && (
           <div className="px-2.5 py-1.5 border-b border-metro-border bg-metro-bg/60 flex items-center gap-1 overflow-x-auto no-scrollbar shrink-0">
             <button
               type="button"
@@ -531,9 +550,9 @@ export const SearchModal: React.FC<SearchModalProps> = ({
                     </span>
 
                     <div className="flex-1 min-w-0 space-y-0.5">
-                      {(scope === 'all' || item.matchCount > 1) && (
+                      {(scope !== 'current' || item.matchCount > 1) && (
                         <div className="flex items-center justify-between gap-2 text-[10px] font-mono text-metro-muted">
-                          {scope === 'all' ? (
+                          {scope !== 'current' ? (
                             <span className="truncate font-medium text-metro-ink/80">
                               {item.docTitle}
                             </span>

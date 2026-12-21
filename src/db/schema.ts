@@ -834,6 +834,7 @@ export async function updateDocumentMeta(
       | 'indexedPageCount'
       | 'indexingComplete'
       | 'pages'
+      | 'folder'
     >
   >
 ): Promise<void> {
@@ -931,6 +932,11 @@ export async function getInkStrokesByDoc(docId: string): Promise<InkStrokeRecord
   const db = await getLexiconDB();
   const items = await db.getAllFromIndex('inkStrokes', 'by-doc', docId);
   return items.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+export async function getAllInkStrokes(): Promise<InkStrokeRecord[]> {
+  const db = await getLexiconDB();
+  return db.getAll('inkStrokes');
 }
 
 export async function saveInkStroke(stroke: InkStrokeRecord): Promise<void> {

@@ -4,7 +4,11 @@ import {
   ArrowUpDown,
   BookOpen,
   Check,
+  CheckSquare,
+  Columns2,
   FileText,
+  Folder,
+  FolderInput,
   Highlighter,
   Layers,
   LayoutGrid,
@@ -13,6 +17,7 @@ import {
   Loader2,
   Plus,
   Search,
+  Square,
   Trash2,
   Upload,
   X,
@@ -22,12 +27,20 @@ import {
   getAllHighlights,
   type LexiconDocument,
 } from '../db/schema';
+import { PdfCoverThumb } from '../features/library/PdfCoverThumb';
+import {
+  listUniqueFolders,
+  matchesStatusFilter,
+  type LibraryStatusFilter,
+} from '../features/library/folderHelpers';
 
 interface LibraryViewProps {
   documents: LexiconDocument[];
   openDocIds: string[];
   activeDocId: string | null;
   activeDocTitle?: string | null;
+  splitDocId?: string | null;
+  canOpenInSplit?: boolean;
   importing: boolean;
   importStatus?: string | null;
   importError?: string | null;
@@ -35,7 +48,9 @@ interface LibraryViewProps {
   onReturnToReader: () => void;
   onImportFiles: (files: FileList) => Promise<void>;
   onOpenDocument: (docId: string) => void;
+  onOpenInSplit?: (docId: string) => void;
   onDeleteDocument: (docId: string) => void;
+  onMoveDocumentsToFolder?: (docIds: string[], folder: string) => void | Promise<void>;
 }
 
 type SortKey = 'recent' | 'title' | 'progress' | 'pages';
@@ -74,13 +89,15 @@ function formatRelativeTime(ts: number): string {
   return new Date(ts).toLocaleDateString();
 }
 
-const VIEW_PREF_KEY = 'lexicon-library-view-v1';
+const VIEW_PREF_KEY = 'lexicon-library-view-v2';
 
 export const LibraryView: React.FC<LibraryViewProps> = ({
   documents,
   openDocIds,
   activeDocId,
   activeDocTitle,
+  splitDocId,
+  canOpenInSplit = false,
   importing,
   importStatus,
   importError,
@@ -88,20 +105,28 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onReturnToReader,
   onImportFiles,
   onOpenDocument,
+  onOpenInSplit,
   onDeleteDocument,
+  onMoveDocumentsToFolder,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [folderFilter, setFolderFilter] = useState<string>('all');
+  const [statusFilter, setStatusFilter] = useState<LibraryStatusFilter>('all');
+  const [bulkFolderInput, setBulkFolderInput] = useState('');
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<SortKey>('recent');
   const [viewMode, setViewMode] = useState<ViewMode>(() => {
     try {
-      return window.localStorage.getItem(VIEW_PREF_KEY) === 'list' ? 'list' : 'grid';
+      return window.localStorage.getItem(VIEW_PREF_KEY) === 'grid' ? 'grid' : 'list';
     } catch {
-      return 'grid';
+      return 'list';
     }
   });
   const [isDraggingOver, setIsDraggingOver] = useState(false);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [confirmBulkDelete, setConfirmBulkDelete] = useState(false);
+  const [focusedIndex, setFocusedIndex] = useState<number>(-1);
   const [statsByDoc, setStatsByDoc] = useState<Record<string, DocStudyStats>>({});
 
   useEffect(() => {
@@ -142,6 +167,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   }, [documents.length]);
 
   const openSet = useMemo(() => new Set(openDocIds), [openDocIds]);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
   const totalStats = useMemo(() => {
     let pages = 0;
@@ -157,13 +183,23 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     return { docs: documents.length, pages, highlights, cards, due };
   }, [documents, statsByDoc]);
 
+  const folderOptions = useMemo(() => listUniqueFolders(documents), [documents]);
+
   const visibleDocs = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const filtered = q
-      ? documents.filter(
-          (d) => d.title.toLowerCase().includes(q) || d.fileName.toLowerCase().includes(q)
-        )
-      : [...documents];
+    const filtered = documents.filter((d) => {
+      if (q && !d.title.toLowerCase().includes(q) && !d.fileName.toLowerCase().includes(q)) {
+        return false;
+      }
+      if (folderFilter !== 'all' && (d.folder || 'Library') !== folderFilter) {
+        return false;
+      }
+      const stats = statsByDoc[d.id] ?? { highlights: 0, cards: 0, dueCards: 0 };
+      if (!matchesStatusFilter(d, statusFilter, stats)) {
+        return false;
+      }
+      return true;
+    });
     filtered.sort((a, b) => {
       if (sortBy === 'title') return a.title.localeCompare(b.title);
       if (sortBy === 'progress') return getProgressPct(b) - getProgressPct(a);
@@ -171,7 +207,117 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       return (b.lastOpenedAt || b.addedAt || 0) - (a.lastOpenedAt || a.addedAt || 0);
     });
     return filtered;
-  }, [documents, query, sortBy]);
+  }, [documents, query, sortBy, folderFilter, statusFilter, statsByDoc]);
+
+  // Keep focusedIndex in bounds and drop deleted IDs from selection
+  useEffect(() => {
+    const validIds = new Set(documents.map((d) => d.id));
+    setSelectedIds((prev) => {
+      const next = prev.filter((id) => validIds.has(id));
+      return next.length === prev.length ? prev : next;
+    });
+  }, [documents]);
+
+  useEffect(() => {
+    if (visibleDocs.length === 0) {
+      setFocusedIndex(-1);
+    } else if (focusedIndex >= visibleDocs.length) {
+      setFocusedIndex(visibleDocs.length - 1);
+    }
+  }, [visibleDocs.length, focusedIndex]);
+
+  // Keyboard navigation: ArrowUp/Down (or j/k), Enter to open, S for Split View, Escape to clear
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const inInput = Boolean(
+        target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
+      );
+      if (e.key === 'Escape') {
+        if (confirmBulkDelete) {
+          setConfirmBulkDelete(false);
+          e.preventDefault();
+          return;
+        }
+        if (confirmDeleteId) {
+          setConfirmDeleteId(null);
+          e.preventDefault();
+          return;
+        }
+        if (selectedIds.length > 0) {
+          setSelectedIds([]);
+          e.preventDefault();
+          return;
+        }
+        if (!inInput && canReturnToReader) {
+          onReturnToReader();
+          e.preventDefault();
+        }
+        return;
+      }
+      if (inInput || e.metaKey || e.ctrlKey || e.altKey || visibleDocs.length === 0) return;
+
+      if (e.key === 'ArrowDown' || e.key === 'j') {
+        e.preventDefault();
+        setFocusedIndex((idx) => Math.min(visibleDocs.length - 1, idx < 0 ? 0 : idx + 1));
+      } else if (e.key === 'ArrowUp' || e.key === 'k') {
+        e.preventDefault();
+        setFocusedIndex((idx) => Math.max(0, idx < 0 ? 0 : idx - 1));
+      } else if (e.key === 'Enter' && focusedIndex >= 0 && visibleDocs[focusedIndex]) {
+        e.preventDefault();
+        onOpenDocument(visibleDocs[focusedIndex].id);
+      } else if (
+        (e.key === 's' || e.key === 'S') &&
+        canOpenInSplit &&
+        onOpenInSplit &&
+        focusedIndex >= 0 &&
+        visibleDocs[focusedIndex]
+      ) {
+        e.preventDefault();
+        onOpenInSplit(visibleDocs[focusedIndex].id);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    visibleDocs,
+    focusedIndex,
+    selectedIds.length,
+    confirmDeleteId,
+    confirmBulkDelete,
+    canReturnToReader,
+    canOpenInSplit,
+    onReturnToReader,
+    onOpenDocument,
+    onOpenInSplit,
+  ]);
+
+  const toggleSelectId = (docId: string) => {
+    setConfirmBulkDelete(false);
+    setSelectedIds((prev) =>
+      prev.includes(docId) ? prev.filter((id) => id !== docId) : [...prev, docId]
+    );
+  };
+
+  const allVisibleSelected =
+    visibleDocs.length > 0 && visibleDocs.every((d) => selectedSet.has(d.id));
+
+  const toggleSelectAllVisible = () => {
+    setConfirmBulkDelete(false);
+    if (allVisibleSelected) {
+      setSelectedIds([]);
+    } else {
+      setSelectedIds(visibleDocs.map((d) => d.id));
+    }
+  };
+
+  const handleBulkDelete = () => {
+    for (const id of selectedIds) {
+      onDeleteDocument(id);
+    }
+    setSelectedIds([]);
+    setConfirmBulkDelete(false);
+  };
 
   const recentDoc = useMemo(() => {
     if (documents.length === 0) return null;
@@ -191,7 +337,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   return (
     <main
       data-ui-id="integrated-library-view"
-      className="flex-1 min-w-0 h-full bg-metro-bg flex flex-col overflow-hidden relative"
+      className="fixed inset-0 z-40 bg-metro-bg flex flex-col overflow-hidden"
       onDragOver={(e) => {
         e.preventDefault();
         if (!isDraggingOver) setIsDraggingOver(true);
@@ -279,31 +425,31 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           <div className="flex items-center border border-metro-border rounded-[2px] overflow-hidden shrink-0">
             <button
               type="button"
-              onClick={() => setViewMode('grid')}
-              title="Grid view"
-              aria-label="Grid view"
-              aria-pressed={viewMode === 'grid'}
-              className={`h-7 w-7 flex items-center justify-center cursor-pointer ${
-                viewMode === 'grid'
-                  ? 'bg-metro-accent text-metro-accent-ink'
-                  : 'bg-metro-bg text-metro-muted hover:text-metro-ink'
-              }`}
-            >
-              <LayoutGrid className="w-3.5 h-3.5" />
-            </button>
-            <button
-              type="button"
               onClick={() => setViewMode('list')}
               title="List view"
               aria-label="List view"
               aria-pressed={viewMode === 'list'}
-              className={`h-7 w-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
+              className={`h-7 w-7 flex items-center justify-center cursor-pointer ${
                 viewMode === 'list'
                   ? 'bg-metro-accent text-metro-accent-ink'
                   : 'bg-metro-bg text-metro-muted hover:text-metro-ink'
               }`}
             >
               <List className="w-3.5 h-3.5" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('grid')}
+              title="Grid view"
+              aria-label="Grid view"
+              aria-pressed={viewMode === 'grid'}
+              className={`h-7 w-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
+                viewMode === 'grid'
+                  ? 'bg-metro-accent text-metro-accent-ink'
+                  : 'bg-metro-bg text-metro-muted hover:text-metro-ink'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5" />
             </button>
           </div>
 
@@ -337,6 +483,162 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       </div>
 
+      {/* Bulk Action Bar */}
+      {selectedIds.length > 0 && (
+        <div className="shrink-0 px-4 py-1.5 border-b border-metro-border bg-metro-accent-soft/60 flex items-center justify-between gap-2 text-xs">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={toggleSelectAllVisible}
+              className="flex items-center gap-1 text-[11px] font-mono text-metro-ink hover:text-metro-accent cursor-pointer"
+            >
+              {allVisibleSelected ? (
+                <CheckSquare className="w-3.5 h-3.5 text-metro-accent" />
+              ) : (
+                <Square className="w-3.5 h-3.5 text-metro-muted" />
+              )}
+              <span>{selectedIds.length} selected</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectedIds([]);
+                setConfirmBulkDelete(false);
+              }}
+              className="text-[11px] text-metro-muted hover:text-metro-ink cursor-pointer"
+            >
+              Clear
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {onMoveDocumentsToFolder && (
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  const targetFolder = bulkFolderInput.trim();
+                  if (!targetFolder) return;
+                  void onMoveDocumentsToFolder(selectedIds, targetFolder);
+                  setBulkFolderInput('');
+                  setSelectedIds([]);
+                }}
+                className="flex items-center gap-1"
+              >
+                <input
+                  type="text"
+                  list="lexicon-folder-options"
+                  value={bulkFolderInput}
+                  onChange={(e) => setBulkFolderInput(e.target.value)}
+                  placeholder="Move to folder…"
+                  aria-label="Move selected documents to folder"
+                  className="h-6 w-32 px-2 text-[11px] bg-metro-surface border border-metro-border rounded-[2px] text-metro-ink focus:outline-none focus:border-metro-accent"
+                />
+                <datalist id="lexicon-folder-options">
+                  {folderOptions.map((f) => (
+                    <option key={f} value={f} />
+                  ))}
+                </datalist>
+                <button
+                  type="submit"
+                  disabled={!bulkFolderInput.trim()}
+                  className="h-6 px-2 border border-metro-border bg-metro-surface hover:border-metro-accent text-[11px] text-metro-ink rounded-[2px] flex items-center gap-1 cursor-pointer disabled:opacity-40"
+                >
+                  <FolderInput className="w-3 h-3" />
+                  <span>Move</span>
+                </button>
+              </form>
+            )}
+            {confirmBulkDelete ? (
+              <>
+                <button
+                  type="button"
+                  onClick={handleBulkDelete}
+                  className="h-6 px-2.5 bg-metro-danger text-white text-[11px] font-semibold rounded-[2px] cursor-pointer"
+                >
+                  Confirm Delete ({selectedIds.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setConfirmBulkDelete(false)}
+                  className="h-6 px-2 border border-metro-border bg-metro-surface text-[11px] text-metro-muted hover:text-metro-ink rounded-[2px] cursor-pointer"
+                >
+                  Cancel
+                </button>
+              </>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmBulkDelete(true)}
+                className="h-6 px-2 border border-metro-danger/60 bg-metro-surface text-metro-danger hover:bg-metro-danger hover:text-white text-[11px] font-medium rounded-[2px] flex items-center gap-1 cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Delete Selected</span>
+              </button>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* Compact Folder & Smart Filter Strip */}
+      {documents.length > 0 && (
+        <div className="shrink-0 px-4 py-1.5 border-b border-metro-border bg-metro-bg flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
+          <div className="flex items-center gap-1 shrink-0">
+            <button
+              type="button"
+              onClick={() => setFolderFilter('all')}
+              className={`h-5 px-2 text-[10.5px] font-mono rounded-[2px] border cursor-pointer ${
+                folderFilter === 'all'
+                  ? 'bg-metro-ink text-metro-bg border-metro-ink font-semibold'
+                  : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink'
+              }`}
+            >
+              All Folders
+            </button>
+            {folderOptions.map((folder) => {
+              const active = folderFilter === folder;
+              return (
+                <button
+                  key={folder}
+                  type="button"
+                  onClick={() => setFolderFilter(active ? 'all' : folder)}
+                  className={`h-5 px-2 text-[10.5px] font-mono rounded-[2px] border flex items-center gap-1 cursor-pointer ${
+                    active
+                      ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
+                      : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink'
+                  }`}
+                >
+                  <Folder className="w-2.5 h-2.5" />
+                  <span>{folder}</span>
+                </button>
+              );
+            })}
+          </div>
+          <div className="flex items-center gap-1 shrink-0">
+            {(
+              [
+                ['all', 'All'],
+                ['unread', 'Unread'],
+                ['in-progress', 'Reading'],
+                ['due-cards', 'Due'],
+                ['annotated', 'Annotated'],
+              ] as Array<[LibraryStatusFilter, string]>
+            ).map(([id, label]) => (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setStatusFilter(id)}
+                className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
+                  statusFilter === id
+                    ? 'border-metro-accent bg-metro-accent-soft text-metro-accent font-semibold'
+                    : 'border-metro-border bg-metro-surface text-metro-muted hover:text-metro-ink'
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
       {/* Status banners */}
       {importing && importStatus && (
         <div className="px-4 py-1.5 border-b border-metro-border bg-metro-accent-soft text-[11px] font-mono text-metro-accent flex items-center gap-2 shrink-0">
@@ -359,33 +661,33 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       )}
 
       {/* Body */}
-      <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
-        {/* Quick Resume Strip (shown when no search filter and a recent doc exists) */}
+      <div className="flex-1 overflow-y-auto p-3 sm:p-4 space-y-3">
+        {/* Compact Quick Resume Strip */}
         {!query && recentDoc && documents.length > 1 && (
-          <div className="border border-metro-border bg-metro-surface rounded-[2px] p-3 flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-9 h-9 border border-metro-accent/40 bg-metro-accent-soft text-metro-accent flex items-center justify-center rounded-[2px] shrink-0">
-                <BookOpen className="w-4 h-4" />
+          <div className="border border-metro-border bg-metro-surface rounded-[2px] px-3 py-2 flex items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-7 h-7 border border-metro-accent/40 bg-metro-accent-soft text-metro-accent flex items-center justify-center rounded-[2px] shrink-0">
+                <BookOpen className="w-3.5 h-3.5" />
               </div>
-              <div className="min-w-0">
-                <div className="text-[10px] font-mono uppercase tracking-wider text-metro-muted">
-                  Continue Reading
-                </div>
-                <div className="text-xs font-semibold text-metro-ink truncate">
+              <div className="min-w-0 flex flex-wrap items-baseline gap-x-2">
+                <span className="text-[10px] font-mono uppercase tracking-wider text-metro-muted shrink-0">
+                  Resume
+                </span>
+                <span className="text-xs font-semibold text-metro-ink truncate">
                   {recentDoc.title}
-                </div>
-                <div className="text-[10.5px] font-mono tabular-nums text-metro-muted">
-                  Page {recentDoc.lastPage || 1} of {recentDoc.pageCount} · {getProgressPct(recentDoc)}% ·{' '}
+                </span>
+                <span className="text-[10px] font-mono tabular-nums text-metro-muted shrink-0">
+                  p.{recentDoc.lastPage || 1}/{recentDoc.pageCount} · {getProgressPct(recentDoc)}% ·{' '}
                   {formatRelativeTime(recentDoc.lastOpenedAt || recentDoc.addedAt)}
-                </div>
+                </span>
               </div>
             </div>
             <button
               type="button"
               onClick={() => onOpenDocument(recentDoc.id)}
-              className="h-7 px-3 bg-metro-accent text-metro-accent-ink text-xs font-semibold rounded-[2px] cursor-pointer shrink-0"
+              className="h-6 px-2.5 bg-metro-accent text-metro-accent-ink text-[11px] font-semibold rounded-[2px] cursor-pointer shrink-0"
             >
-              Resume
+              Open
             </button>
           </div>
         )}
@@ -415,10 +717,13 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             )}
           </div>
         ) : viewMode === 'grid' ? (
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {visibleDocs.map((doc) => {
+          <div className="grid grid-cols-[repeat(auto-fill,minmax(195px,1fr))] gap-2">
+            {visibleDocs.map((doc, idx) => {
               const isActive = doc.id === activeDocId;
+              const isSplit = Boolean(splitDocId && doc.id === splitDocId);
               const isOpenTab = openSet.has(doc.id);
+              const isSelected = selectedSet.has(doc.id);
+              const isFocused = idx === focusedIndex;
               const pct = getProgressPct(doc);
               const stats = statsByDoc[doc.id] ?? { highlights: 0, cards: 0, dueCards: 0 };
               const confirming = confirmDeleteId === doc.id;
@@ -426,6 +731,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <div
                   key={doc.id}
                   onClick={() => onOpenDocument(doc.id)}
+                  onMouseEnter={() => setFocusedIndex(idx)}
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => {
@@ -434,82 +740,96 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       onOpenDocument(doc.id);
                     }
                   }}
-                  className={`border rounded-[2px] p-3 flex flex-col gap-2.5 cursor-pointer transition-colors ${
-                    isActive
-                      ? 'border-metro-accent bg-metro-accent-soft/40'
+                  className={`border rounded-[2px] p-2 flex flex-col gap-1.5 cursor-pointer transition-colors ${
+                    isSelected || isFocused
+                      ? 'border-metro-accent bg-metro-accent-soft/50'
+                      : isActive
+                      ? 'border-metro-accent/80 bg-metro-accent-soft/30'
                       : 'border-metro-border bg-metro-surface hover:border-metro-accent'
                   }`}
                 >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="flex items-start gap-2 min-w-0">
-                      <FileText
-                        className={`w-4 h-4 mt-0.5 shrink-0 ${
-                          isActive ? 'text-metro-accent' : 'text-metro-muted'
-                        }`}
-                      />
-                      <div className="min-w-0">
-                        <div className="text-xs font-semibold text-metro-ink line-clamp-2 leading-snug">
-                          {doc.title}
-                        </div>
-                        <div className="mt-0.5 text-[10.5px] font-mono tabular-nums text-metro-muted">
-                          {doc.studyPageCount || doc.pageCount}p · {formatFileSize(doc.sizeBytes)}
-                        </div>
-                      </div>
-                    </div>
-                    {(isActive || isOpenTab) && (
-                      <span
-                        className={`px-1.5 py-0.5 text-[9.5px] font-mono uppercase border rounded-[1px] shrink-0 ${
-                          isActive
-                            ? 'bg-metro-accent text-metro-accent-ink border-metro-accent'
-                            : 'bg-metro-bg text-metro-muted border-metro-border'
-                        }`}
+                  {/* Cached first-page cover thumbnail */}
+                  <PdfCoverThumb docId={doc.id} alt={doc.title} className="w-full h-24" />
+                  {/* Row 1: Checkbox + compact title + status tags */}
+                  <div className="flex items-start justify-between gap-1.5 min-w-0">
+                    <div className="flex items-center gap-1.5 min-w-0">
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSelectId(doc.id);
+                        }}
+                        aria-label={`Select ${doc.title}`}
+                        className="text-metro-muted hover:text-metro-accent cursor-pointer shrink-0"
                       >
-                        {isActive ? 'Active' : 'Open'}
+                        {isSelected ? (
+                          <CheckSquare className="w-3.5 h-3.5 text-metro-accent" />
+                        ) : (
+                          <Square className="w-3.5 h-3.5 opacity-60" />
+                        )}
+                      </button>
+                      <span
+                        title={doc.title}
+                        className="text-[11.5px] font-semibold text-metro-ink truncate leading-tight"
+                      >
+                        {doc.title}
                       </span>
+                    </div>
+                    {(isActive || isSplit || isOpenTab) && (
+                      <div className="flex items-center gap-0.5 shrink-0">
+                        {isSplit && (
+                          <span className="px-1 text-[8.5px] font-mono uppercase border border-metro-accent/60 bg-metro-accent-soft text-metro-accent rounded-[1px]">
+                            Split
+                          </span>
+                        )}
+                        {(isActive || isOpenTab) && (
+                          <span
+                            className={`px-1 text-[8.5px] font-mono uppercase border rounded-[1px] ${
+                              isActive
+                                ? 'bg-metro-accent text-metro-accent-ink border-metro-accent'
+                                : 'bg-metro-bg text-metro-muted border-metro-border'
+                            }`}
+                          >
+                            {isActive ? 'On' : 'Tab'}
+                          </span>
+                        )}
+                      </div>
                     )}
                   </div>
 
-                  {/* Reading progress bar */}
+                  {/* Row 2: Slim progress bar + metadata */}
                   <div className="space-y-1">
-                    <div className="h-1 w-full bg-metro-bg border border-metro-border/50 overflow-hidden">
-                      <div
-                        className="h-full bg-metro-accent"
-                        style={{ width: `${pct}%` }}
-                      />
+                    <div className="h-[3px] w-full bg-metro-bg overflow-hidden">
+                      <div className="h-full bg-metro-accent" style={{ width: `${pct}%` }} />
                     </div>
-                    <div className="flex items-center justify-between text-[10px] font-mono tabular-nums text-metro-muted">
-                      <span>
-                        p.{doc.lastPage || 1}/{doc.pageCount} ({pct}%)
+                    <div className="flex items-center justify-between gap-1 text-[9.5px] font-mono tabular-nums text-metro-muted">
+                      <span className="truncate">
+                        {doc.lastPage || 1}/{doc.pageCount}p · {pct}% · {formatFileSize(doc.sizeBytes)}
                       </span>
-                      <span>{formatRelativeTime(doc.lastOpenedAt || doc.addedAt)}</span>
+                      <span className="shrink-0">
+                        {formatRelativeTime(doc.lastOpenedAt || doc.addedAt)}
+                      </span>
                     </div>
                   </div>
 
-                  {/* Footer metrics + delete */}
-                  <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-metro-border/60">
-                    <div className="flex items-center gap-2.5 text-[10.5px] font-mono tabular-nums text-metro-muted">
-                      <span className="inline-flex items-center gap-1" title="Highlights">
-                        <Highlighter className="w-3 h-3" />
+                  {/* Row 3: Tiny stats + inline actions */}
+                  <div className="flex items-center justify-between gap-1 pt-0.5">
+                    <div className="flex items-center gap-2 text-[9.5px] font-mono tabular-nums text-metro-muted min-w-0">
+                      <span className="inline-flex items-center gap-0.5" title="Highlights">
+                        <Highlighter className="w-2.5 h-2.5" />
                         {stats.highlights}
                       </span>
-                      <span className="inline-flex items-center gap-1" title="Flashcards">
-                        <Layers className="w-3 h-3" />
+                      <span className="inline-flex items-center gap-0.5" title="Flashcards">
+                        <Layers className="w-2.5 h-2.5" />
                         {stats.cards}
                         {stats.dueCards > 0 && (
-                          <span className="text-metro-accent font-semibold">
-                            ·{stats.dueCards}
-                          </span>
+                          <span className="text-metro-accent font-semibold">·{stats.dueCards}</span>
                         )}
                       </span>
-                      {doc.indexingComplete === false && doc.pageCount > 60 && (
-                        <span className="text-metro-accent">
-                          {doc.indexedPageCount ?? 0}/{doc.pageCount}
-                        </span>
-                      )}
                     </div>
 
                     <div
-                      className="flex items-center gap-1"
+                      className="flex items-center gap-0.5 shrink-0"
                       onClick={(e) => e.stopPropagation()}
                     >
                       {confirming ? (
@@ -520,33 +840,46 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                               setConfirmDeleteId(null);
                               onDeleteDocument(doc.id);
                             }}
-                            title="Confirm delete"
-                            aria-label={`Confirm delete ${doc.title}`}
-                            className="h-6 px-1.5 bg-metro-danger text-white text-[10px] font-mono font-semibold rounded-[2px] flex items-center gap-0.5 cursor-pointer"
+                            className="h-5 px-1.5 bg-metro-danger text-white text-[9.5px] font-mono font-semibold rounded-[2px] flex items-center gap-0.5 cursor-pointer"
                           >
-                            <Check className="w-3 h-3" />
+                            <Check className="w-2.5 h-2.5" />
                             <span>Del</span>
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(null)}
-                            title="Cancel"
-                            aria-label="Cancel delete"
-                            className="h-6 w-6 border border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink rounded-[2px] flex items-center justify-center cursor-pointer"
+                            className="h-5 w-5 border border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink rounded-[2px] flex items-center justify-center cursor-pointer"
                           >
-                            <X className="w-3 h-3" />
+                            <X className="w-2.5 h-2.5" />
                           </button>
                         </>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => setConfirmDeleteId(doc.id)}
-                          title="Remove from Library"
-                          aria-label={`Remove ${doc.title}`}
-                          className="h-6 w-6 text-metro-muted hover:text-metro-danger hover:bg-metro-bg rounded-[2px] flex items-center justify-center cursor-pointer"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
+                        <>
+                          {canOpenInSplit && onOpenInSplit && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenInSplit(doc.id)}
+                              title={isSplit ? 'Open in Split View' : 'Open in right split pane'}
+                              aria-label={`Open ${doc.title} in split view`}
+                              className={`h-5 w-5 rounded-[2px] flex items-center justify-center cursor-pointer ${
+                                isSplit
+                                  ? 'bg-metro-accent-soft text-metro-accent'
+                                  : 'text-metro-muted hover:text-metro-accent hover:bg-metro-bg'
+                              }`}
+                            >
+                              <Columns2 className="w-3 h-3" />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(doc.id)}
+                            title="Remove from Library"
+                            aria-label={`Remove ${doc.title}`}
+                            className="h-5 w-5 text-metro-muted hover:text-metro-danger hover:bg-metro-bg rounded-[2px] flex items-center justify-center cursor-pointer"
+                          >
+                            <Trash2 className="w-3 h-3" />
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
@@ -556,9 +889,12 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
           </div>
         ) : (
           <div className="border border-metro-border rounded-[2px] divide-y divide-metro-border bg-metro-surface overflow-hidden">
-            {visibleDocs.map((doc) => {
+            {visibleDocs.map((doc, idx) => {
               const isActive = doc.id === activeDocId;
+              const isSplit = Boolean(splitDocId && doc.id === splitDocId);
               const isOpenTab = openSet.has(doc.id);
+              const isSelected = selectedSet.has(doc.id);
+              const isFocused = idx === focusedIndex;
               const pct = getProgressPct(doc);
               const stats = statsByDoc[doc.id] ?? { highlights: 0, cards: 0, dueCards: 0 };
               const confirming = confirmDeleteId === doc.id;
@@ -566,6 +902,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 <div
                   key={doc.id}
                   onClick={() => onOpenDocument(doc.id)}
+                  onMouseEnter={() => setFocusedIndex(idx)}
                   role="button"
                   tabIndex={0}
                   onKeyDown={(e) => {
@@ -575,12 +912,29 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                     }
                   }}
                   className={`px-3 py-2.5 flex items-center justify-between gap-3 cursor-pointer ${
-                    isActive
-                      ? 'bg-metro-accent-soft/45'
+                    isSelected || isFocused
+                      ? 'bg-metro-accent-soft/60'
+                      : isActive
+                      ? 'bg-metro-accent-soft/35'
                       : 'hover:bg-metro-bg'
                   }`}
                 >
                   <div className="flex items-center gap-2.5 min-w-0 flex-1">
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        toggleSelectId(doc.id);
+                      }}
+                      aria-label={`Select ${doc.title}`}
+                      className="text-metro-muted hover:text-metro-accent cursor-pointer shrink-0"
+                    >
+                      {isSelected ? (
+                        <CheckSquare className="w-4 h-4 text-metro-accent" />
+                      ) : (
+                        <Square className="w-4 h-4 opacity-60" />
+                      )}
+                    </button>
                     <FileText
                       className={`w-4 h-4 shrink-0 ${
                         isActive ? 'text-metro-accent' : 'text-metro-muted'
@@ -591,6 +945,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         <span className="text-xs font-semibold text-metro-ink truncate">
                           {doc.title}
                         </span>
+                        {isSplit && (
+                          <span className="px-1 py-0 text-[9px] font-mono uppercase border border-metro-accent/60 bg-metro-accent-soft text-metro-accent rounded-[1px] shrink-0">
+                            Split
+                          </span>
+                        )}
                         {(isActive || isOpenTab) && (
                           <span
                             className={`px-1 py-0 text-[9px] font-mono uppercase border rounded-[1px] shrink-0 ${
@@ -659,20 +1018,47 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         </button>
                       </>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => setConfirmDeleteId(doc.id)}
-                        title="Remove from Library"
-                        aria-label={`Remove ${doc.title}`}
-                        className="h-7 w-7 text-metro-muted hover:text-metro-danger hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+                      <>
+                        {canOpenInSplit && onOpenInSplit && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenInSplit(doc.id)}
+                            title={isSplit ? 'Open in Split View' : 'Open in right split pane'}
+                            aria-label={`Open ${doc.title} in split view`}
+                            className={`h-7 w-7 rounded-[2px] flex items-center justify-center cursor-pointer ${
+                              isSplit
+                                ? 'bg-metro-accent-soft text-metro-accent'
+                                : 'text-metro-muted hover:text-metro-accent hover:bg-metro-surface-alt'
+                            }`}
+                          >
+                            <Columns2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(doc.id)}
+                          title="Remove from Library"
+                          aria-label={`Remove ${doc.title}`}
+                          className="h-7 w-7 text-metro-muted hover:text-metro-danger hover:bg-metro-surface-alt rounded-[2px] flex items-center justify-center cursor-pointer"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </>
                     )}
                   </div>
                 </div>
               );
             })}
+          </div>
+        )}
+
+        {/* Subtle keyboard hint */}
+        {visibleDocs.length > 0 && (
+          <div className="hidden sm:flex items-center justify-end gap-3 text-[10px] font-mono text-metro-muted/80 pt-1">
+            <span>↑↓ Navigate</span>
+            <span>Enter Open</span>
+            {canOpenInSplit && <span>S Split</span>}
+            {canReturnToReader && <span>Esc Reader</span>}
           </div>
         )}
       </div>

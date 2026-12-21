@@ -8,12 +8,13 @@ import {
   type PageTextRecord,
 } from '../db/schema';
 
-export type DocumentSearchScope = 'current' | 'all';
+export type DocumentSearchScope = 'current' | 'open' | 'all';
 
 export interface DocumentSearchOptions {
   query: string;
   scope: DocumentSearchScope;
   activeDocId: string | null;
+  openDocIds?: string[];
   documents: LexiconDocument[];
   caseSensitive?: boolean;
   wholeWord?: boolean;
@@ -194,9 +195,12 @@ export async function searchDocuments(
   const wholeWord = Boolean(options.wholeWord);
   const maxResults = options.maxResults ?? 120;
 
+  const openSet = new Set(options.openDocIds ?? (options.activeDocId ? [options.activeDocId] : []));
   const targetDocs =
     options.scope === 'current' && options.activeDocId
       ? options.documents.filter((d) => d.id === options.activeDocId)
+      : options.scope === 'open' && openSet.size > 0
+      ? options.documents.filter((d) => openSet.has(d.id))
       : options.documents;
 
   if (targetDocs.length === 0) {

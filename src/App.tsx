@@ -93,6 +93,7 @@ import type { RagSearchHit } from './workers/rag.worker';
 import { TopUtilityBar } from './components/TopUtilityBar';
 import { LeftSidebar, type FlashcardPanelTab } from './components/LeftSidebar';
 import { CenterCanvas, type PageJumpRequest } from './components/CenterCanvas';
+import { SharedReaderToolsProvider } from './components/reader/SharedReaderToolsContext';
 import { RightCompanion, type CompanionTab } from './components/RightCompanion';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PluginHost } from './plugins/PluginHost';
@@ -123,6 +124,19 @@ import { recordReviewRating } from './plugins/review-analytics/storage';
 import { recordCardLapse } from './plugins/leech-manager/storage';
 import { applyCustomAppearance, loadCustomAppearance } from './plugins/custom-theme/storage';
 import { FocusRulerOverlay } from './plugins/focus-ruler/FocusRulerOverlay';
+import {
+  createJumpHistory,
+  pushJumpEntry,
+  stepJumpHistory,
+  type JumpHistoryState,
+} from './features/navigation/jumpHistory';
+import {
+  loadSplitOrientation,
+  saveSplitOrientation,
+  type SplitOrientation,
+} from './features/split/splitOrientation';
+import { rotatePageClockwise } from './features/reader/pageRotation';
+import { PdfToolsPopover } from './features/pdf/PdfToolsPopover';
 
 const LibraryView = React.lazy(() =>
   import('./components/LibraryView').then((m) => ({ default: m.LibraryView }))
@@ -148,6 +162,7 @@ const TagManagerModal = React.lazy(() =>
 const CustomPluginModal = React.lazy(() =>
   import('./plugins/custom/CustomPluginModal').then((m) => ({ default: m.CustomPluginModal }))
 );
+const SplitViewPlugin = React.lazy(() => import('./plugins/split-view/SplitViewPlugin'));
 
 export default function App() {
   const aiProvider = useMemo(() => getAIProvider(), []);
@@ -165,6 +180,31 @@ export default function App() {
   const [rightPaneOpen, setRightPaneOpen] = useState(false);
   const [leftWidth, setLeftWidth] = useState(336);
   const [rightWidth, setRightWidth] = useState(340);
+  const [splitRatio, setSplitRatio] = useState<number>(() => {
+    try {
+      const saved = Number(window.localStorage.getItem('lexicon-split-ratio-v1'));
+      if (Number.isFinite(saved) && saved >= 0.25 && saved <= 0.75) return saved;
+    } catch {
+      // ignore storage errors
+    }
+    return 0.5;
+  });
+  const docSpaceRef = useRef<HTMLDivElement>(null);
+  const [splitDocId, setSplitDocId] = useState<string | null>(null);
+  const [splitDocRequest, setSplitDocRequest] = useState<{ docId: string; nonce: number } | null>(
+    null
+  );
+  const [focusedSplitPane, setFocusedSplitPane] = useState<'main' | 'split'>('main');
+  const [sharedToolbarEl, setSharedToolbarEl] = useState<HTMLDivElement | null>(null);
+  const [splitOrientation, setSplitOrientation] = useState<SplitOrientation>(() =>
+    loadSplitOrientation()
+  );
+  const [zenMode, setZenMode] = useState(false);
+  const [pdfToolsOpen, setPdfToolsOpen] = useState(false);
+  const [rotationVersion, setRotationVersion] = useState(0);
+  const [marginNoteVersion, setMarginNoteVersion] = useState(0);
+  const [jumpHistory, setJumpHistory] = useState<JumpHistoryState>(() => createJumpHistory());
+  const [inkRedoStack, setInkRedoStack] = useState<InkStrokeRecord[]>([]);
   const [companionTab, setCompanionTab] = useState<CompanionTab>('toc');
   const [flashcardTab, setFlashcardTab] = useState<FlashcardPanelTab>('review');
 
@@ -709,7 +749,15 @@ export default function App() {
   );
 
   const handleJumpToTarget = useCallback(
-    (target: { docId: string; page: number; bbox?: NormalizedRect; flash?: boolean }) => {
+    (
+      target: { docId: string; page: number; bbox?: NormalizedRect; flash?: boolean },
+      skipHistory = false
+    ) => {
+      if (!skipHistory && activeDocId) {
+        setJumpHistory((prev) =>
+          pushJumpEntry(prev, { docId: activeDocId, page: currentPage })
+        );
+      }
       if (activeDocId && activeDocId !== target.docId) {
         flushPendingLastPage();
       }
@@ -730,8 +778,22 @@ export default function App() {
         nonce: Date.now() + Math.random(),
       });
     },
-    [activeDocId, openDocIds, flushPendingLastPage]
+    [activeDocId, currentPage, openDocIds, flushPendingLastPage]
   );
+
+  const handleGoBackJump = useCallback(() => {
+    const stepped = stepJumpHistory(jumpHistory, -1);
+    if (!stepped.entry) return;
+    setJumpHistory(stepped.nextState);
+    handleJumpToTarget({ docId: stepped.entry.docId, page: stepped.entry.page, flash: false }, true);
+  }, [jumpHistory, handleJumpToTarget]);
+
+  const handleGoForwardJump = useCallback(() => {
+    const stepped = stepJumpHistory(jumpHistory, 1);
+    if (!stepped.entry) return;
+    setJumpHistory(stepped.nextState);
+    handleJumpToTarget({ docId: stepped.entry.docId, page: stepped.entry.page, flash: false }, true);
+  }, [jumpHistory, handleJumpToTarget]);
 
   const handleExplicitPageJump = useCallback(
     (page: number) => {
@@ -871,21 +933,24 @@ export default function App() {
 
   const handleCreateExcerpt = useCallback(
     async (payload: {
+      docId?: string;
       page: number;
       text: string;
       bbox?: NormalizedRect;
       imageDataUrl?: string;
       label?: string;
     }) => {
-      if (!activeDoc) return;
+      const targetDoc =
+        (payload.docId ? documents.find((d) => d.id === payload.docId) : activeDoc) ?? activeDoc;
+      if (!targetDoc) return;
       const cleanText = payload.text.trim();
-      const pageLabel = getStudyPageInfo(activeDoc, payload.page).label;
+      const pageLabel = getStudyPageInfo(targetDoc, payload.page).label;
       const defaultLabel = cleanText
         ? cleanText.replace(/\s+/g, ' ').split(' ').slice(0, 7).join(' ')
         : `Excerpt (p. ${pageLabel})`;
       const pin: FocusPinRecord = {
         id: `ex-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-        docId: activeDoc.id,
+        docId: targetDoc.id,
         kind: 'excerpt',
         label: payload.label?.trim() || defaultLabel,
         text: cleanText,
@@ -896,11 +961,13 @@ export default function App() {
         createdAt: Date.now(),
       };
       await saveFocusPin(pin);
-      setFocusPins((prev) => [...prev, pin]);
+      if (targetDoc.id === activeDoc?.id) {
+        setFocusPins((prev) => [...prev, pin]);
+      }
       setDeckNotice(null);
       showSavedToast(pin.id, 'Excerpt saved', pageLabel, 'excerpt');
     },
-    [activeDoc, showSavedToast]
+    [activeDoc, documents, showSavedToast]
   );
 
   const handleTogglePinTag = async (pinId: string, tag: StudyTag) => {
@@ -912,16 +979,32 @@ export default function App() {
     await saveFocusPin(updated);
   };
 
-  // Stylus / Ink stroke persistence handlers
+  // Stylus / Ink stroke persistence handlers with Redo history
   const handleSaveInkStroke = useCallback(async (stroke: InkStrokeRecord) => {
+    setInkRedoStack([]);
     setInkStrokes((prev) => [...prev, stroke]);
     await saveInkStroke(stroke);
   }, []);
 
-  const handleDeleteInkStroke = useCallback(async (id: string) => {
-    setInkStrokes((prev) => prev.filter((s) => s.id !== id));
-    await deleteInkStroke(id);
-  }, []);
+  const handleDeleteInkStroke = useCallback(
+    async (id: string) => {
+      const target = inkStrokes.find((s) => s.id === id);
+      if (target) {
+        setInkRedoStack((prev) => [...prev.slice(-39), target]);
+      }
+      setInkStrokes((prev) => prev.filter((s) => s.id !== id));
+      await deleteInkStroke(id);
+    },
+    [inkStrokes]
+  );
+
+  const handleRedoInkStroke = useCallback(async () => {
+    const last = inkRedoStack[inkRedoStack.length - 1];
+    if (!last) return;
+    setInkRedoStack((prev) => prev.slice(0, -1));
+    setInkStrokes((prev) => [...prev, last]);
+    await saveInkStroke(last);
+  }, [inkRedoStack]);
 
   const handleClearInkPage = useCallback(
     async (page: number) => {
@@ -1007,7 +1090,7 @@ export default function App() {
   }, [activeDoc, highlights, focusPins]);
 
   // Stream-import local PDF files directly as disk-backed Blobs (supports 100 MB+ & 1,000+ page PDFs)
-  const handleImportFiles = async (files: FileList) => {
+  const handleImportFiles = async (files: FileList | File[]) => {
     setImportingPdf(true);
     setImportError(null);
     setImportStatus('Preparing PDF import...');
@@ -1077,6 +1160,12 @@ export default function App() {
     if (activeDocId === docId) {
       setActiveDocId(refreshed[0]?.id ?? null);
       setCurrentPage(refreshed[0]?.lastPage ?? 1);
+    }
+    if (refreshed.length === 0 && activePluginId === 'split-view') {
+      setActivePluginId(null);
+      setSplitDocId(null);
+    } else if (splitDocId === docId) {
+      setSplitDocId(refreshed[0]?.id ?? null);
     }
     if (settings.aiEnabled) {
       await syncRagIndex(refreshed);
@@ -1418,6 +1507,7 @@ export default function App() {
   // Save snipped image directly as a unified Card (front or back image) without interrupting reading
   const handleCreateImageCard = useCallback(
     async (payload: {
+      docId?: string;
       page: number;
       front: string;
       back: string;
@@ -1427,12 +1517,14 @@ export default function App() {
       imageSide: 'front' | 'back';
       tags?: StudyTag[];
     }) => {
-      if (!activeDoc) return;
+      const targetDoc =
+        (payload.docId ? documents.find((d) => d.id === payload.docId) : activeDoc) ?? activeDoc;
+      if (!targetDoc) return;
       const now = Date.now();
       const isBack = payload.imageSide === 'back';
       const card: FlashcardRecord = {
         id: `fc-qa-${now}-${Math.random().toString(36).slice(2, 5)}`,
-        docId: activeDoc.id,
+        docId: targetDoc.id,
         page: payload.page,
         type: 'qa',
         front: payload.front.trim(),
@@ -1453,9 +1545,48 @@ export default function App() {
       };
       await saveFlashcard(card);
       appendCardToState(card);
-      showSavedToast(card.id, 'Card', getStudyPageInfo(activeDoc, payload.page).label);
+      showSavedToast(card.id, 'Card', getStudyPageInfo(targetDoc, payload.page).label);
     },
-    [activeDeckPath, activeDoc, appendCardToState, showSavedToast]
+    [activeDeckPath, activeDoc, documents, appendCardToState, showSavedToast]
+  );
+
+  // Save a local medical lookup definition directly as a unified front/back card
+  const handleQuickCreateLookupCard = useCallback(
+    async (payload: {
+      docId?: string;
+      page: number;
+      front: string;
+      back: string;
+      sourceQuote: string;
+      bbox?: NormalizedRect;
+    }) => {
+      const targetDoc =
+        (payload.docId ? documents.find((d) => d.id === payload.docId) : activeDoc) ?? activeDoc;
+      if (!targetDoc) return;
+      const now = Date.now();
+      const card: FlashcardRecord = {
+        id: `fc-qa-${now}-${Math.random().toString(36).slice(2, 5)}`,
+        docId: targetDoc.id,
+        page: payload.page,
+        type: 'qa',
+        front: payload.front.trim(),
+        back: payload.back.trim(),
+        sourceQuote: payload.sourceQuote || payload.front,
+        bbox: payload.bbox,
+        tags: [],
+        deck: activeDeckPath,
+        interval: 1,
+        repetitions: 0,
+        easeFactor: 2.5,
+        dueDate: now - 1000,
+        lastReviewedAt: null,
+        createdAt: now,
+      };
+      await saveFlashcard(card);
+      appendCardToState(card);
+      showSavedToast(card.id, 'Card', getStudyPageInfo(targetDoc, payload.page).label);
+    },
+    [activeDeckPath, activeDoc, documents, appendCardToState, showSavedToast]
   );
 
   // Attach snipped PDF image into active Create draft (Front or Back)
@@ -1507,6 +1638,7 @@ export default function App() {
   // Direct Image Occlusion Flashcard Creator (true isolated cards in Hide 1, grouped buckets supported)
   const handleCreateOcclusionCard = useCallback(
     async (payload: {
+      docId?: string;
       page: number;
       label: string;
       text: string;
@@ -1519,14 +1651,16 @@ export default function App() {
       sourcePinId?: string;
       tags?: StudyTag[];
     }) => {
-      if (!activeDoc || payload.occlusionRects.length === 0) return;
+      const targetDoc =
+        (payload.docId ? documents.find((d) => d.id === payload.docId) : activeDoc) ?? activeDoc;
+      if (!targetDoc || payload.occlusionRects.length === 0) return;
       const mode: OcclusionMode = payload.occlusionMode ?? 'hide-one-guess-one';
-      const studyLabel = getStudyPageInfo(activeDoc, payload.page).label;
+      const studyLabel = getStudyPageInfo(targetDoc, payload.page).label;
       const title = payload.label.trim() || `Occluded diagram (p. ${studyLabel})`;
       const generalNote = payload.text.trim();
 
       const created = buildOcclusionCards({
-        docId: activeDoc.id,
+        docId: targetDoc.id,
         page: payload.page,
         title,
         generalNote,
@@ -1545,7 +1679,9 @@ export default function App() {
       for (const c of created) {
         await saveFlashcard(c);
       }
-      setFlashcards((prev) => [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+      if (targetDoc.id === activeDoc?.id) {
+        setFlashcards((prev) => [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate));
+      }
       setAllDeckCards((prev) =>
         prev.length > 0 ? [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate) : prev
       );
@@ -1559,7 +1695,7 @@ export default function App() {
         created.map((c) => c.id)
       );
     },
-    [activeDeckPath, activeDoc, showSavedToast]
+    [activeDeckPath, activeDoc, documents, showSavedToast]
   );
 
   // Save or update card from LeftSidebar Create/Edit composer
@@ -2220,6 +2356,63 @@ export default function App() {
     splitterDragRef.current = null;
   };
 
+  // Resizable vertical divider splitting the main document space between primary PDF and Split View
+  const splitDragRef = useRef<{
+    startX: number;
+    startRatio: number;
+    containerWidth: number;
+  } | null>(null);
+
+  const handleMoveDocumentsToFolder = useCallback(async (docIds: string[], folder: string) => {
+    const clean = folder.trim() || 'Library';
+    for (const id of docIds) {
+      await updateDocumentMeta(id, { folder: clean });
+    }
+    setDocuments((prev) =>
+      prev.map((d) => (docIds.includes(d.id) ? { ...d, folder: clean } : d))
+    );
+  }, []);
+
+  const handleToggleSplitOrientation = useCallback(() => {
+    setSplitOrientation((prev) => {
+      const next: SplitOrientation = prev === 'horizontal' ? 'vertical' : 'horizontal';
+      saveSplitOrientation(next);
+      return next;
+    });
+  }, []);
+
+  const startSplitDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    const rect = docSpaceRef.current?.getBoundingClientRect();
+    const size = splitOrientation === 'vertical' ? rect?.height ?? 0 : rect?.width ?? 0;
+    if (size <= 0) return;
+    splitDragRef.current = {
+      startX: splitOrientation === 'vertical' ? e.clientY : e.clientX,
+      startRatio: splitRatio,
+      containerWidth: size,
+    };
+    e.currentTarget.setPointerCapture(e.pointerId);
+  };
+
+  const moveSplitDrag = (e: React.PointerEvent<HTMLDivElement>) => {
+    const drag = splitDragRef.current;
+    if (!drag || drag.containerWidth <= 0) return;
+    const pos = splitOrientation === 'vertical' ? e.clientY : e.clientX;
+    const delta = pos - drag.startX;
+    const next = Math.max(0.25, Math.min(0.75, drag.startRatio + delta / drag.containerWidth));
+    setSplitRatio(next);
+  };
+
+  const endSplitDrag = () => {
+    if (!splitDragRef.current) return;
+    splitDragRef.current = null;
+    try {
+      window.localStorage.setItem('lexicon-split-ratio-v1', String(Math.round(splitRatio * 1000) / 1000));
+    } catch {
+      // ignore storage errors
+    }
+  };
+
   const aiEnabled = Boolean(settings.aiEnabled);
   const aiIsCloud = Boolean(settings.cloudByok.enabled && settings.cloudByok.apiKey.trim());
   const aiIsWebLLM = Boolean(loadedWebLLMModel && !aiIsCloud);
@@ -2427,6 +2620,9 @@ export default function App() {
       theme: settings.theme,
       pageTheme: settings.pageTheme,
       readerMode: settings.readerMode,
+      pageCrop: settings.pageCrop,
+      zoom: settings.zoom,
+      fitToWidth: settings.fitToWidth,
       leftPaneOpen,
       rightPaneOpen,
       openDocument: (docId, page) => {
@@ -2463,6 +2659,18 @@ export default function App() {
           return;
         }
         if (enabledPlugins[id as PluginId]) {
+          if (id === 'split-view') {
+            if (!activeDocId) {
+              if (documents.length === 0) return;
+              const fallback = documents[0];
+              if (!openDocIds.includes(fallback.id)) {
+                setOpenDocIds((prev) => [...prev, fallback.id]);
+              }
+              setActiveDocId(fallback.id);
+              setCurrentPage(fallback.lastPage || 1);
+            }
+            setLibraryOpen(false);
+          }
           setActivePluginId((cur) => (cur === id ? null : id));
         }
       },
@@ -2626,7 +2834,7 @@ export default function App() {
                   searchOpen ||
                   tagManagerOpen ||
                   customPluginModalOpen ||
-                  Boolean(activePluginId) ||
+                  Boolean(activePluginId && activePluginId !== 'split-view') ||
                   studyModeOpen ||
                   settingsOpen ||
                   aiModalOpen ||
@@ -2647,47 +2855,126 @@ export default function App() {
             </>
           )}
 
-          {/* PANE 2: INTEGRATED LIBRARY VIEW (when toggled or all tabs closed) OR VIRTUALIZED PDF READER */}
-          {(libraryOpen || !activeDocId) && (
-            <Suspense fallback={null}>
-              <LibraryView
-                documents={documents}
-                openDocIds={openDocIds}
-                activeDocId={activeDocId}
-                activeDocTitle={activeDoc?.title}
-                importing={importingPdf}
-                importStatus={importStatus}
-                importError={importError}
-                canReturnToReader={Boolean(activeDocId)}
-                onReturnToReader={() => setLibraryOpen(false)}
-                onImportFiles={handleImportFiles}
-                onOpenDocument={(docId) => {
-                  setLibraryOpen(false);
-                  if (docId === activeDocId) return;
-                  flushPendingLastPage();
-                  if (!openDocIds.includes(docId)) {
-                    setOpenDocIds((prev) => [...prev, docId]);
-                  }
-                  const target = documents.find((d) => d.id === docId);
-                  const restoredPage = docLastPagesRef.current.get(docId) ?? target?.lastPage ?? 1;
-                  setPageJumpRequest(null);
-                  setActiveDocId(docId);
-                  setCurrentPage(restoredPage);
-                }}
-                onDeleteDocument={handleDeleteDocument}
-              />
-            </Suspense>
-          )}
+          {/* PANE 2: VIRTUALIZED PDF READER (+ OPTIONAL SPLIT VIEW) + FULL-SCREEN LIBRARY OVERLAY */}
+          {(() => {
+            const isSplitViewActive = Boolean(
+              activePluginId === 'split-view' && enabledPlugins['split-view'] && activeDocId
+            );
+            const showLibrary = libraryOpen || !activeDocId;
 
-          {activeDocId && (
-            <div
-              className={
-                libraryOpen
-                  ? 'hidden'
-                  : 'flex-1 min-w-0 h-full flex overflow-hidden'
-              }
-            >
-              <CenterCanvas
+            return (
+              <>
+                {showLibrary && (
+                  <Suspense fallback={null}>
+                    <LibraryView
+                      documents={documents}
+                      openDocIds={openDocIds}
+                      activeDocId={activeDocId}
+                      activeDocTitle={activeDoc?.title}
+                      splitDocId={isSplitViewActive ? splitDocId : null}
+                      canOpenInSplit={Boolean(enabledPlugins['split-view'] && documents.length > 0)}
+                      importing={importingPdf}
+                      importStatus={importStatus}
+                      importError={importError}
+                      canReturnToReader={Boolean(activeDocId)}
+                      onReturnToReader={() => setLibraryOpen(false)}
+                      onImportFiles={handleImportFiles}
+                      onOpenDocument={(docId) => {
+                        setLibraryOpen(false);
+                        if (docId === activeDocId) return;
+                        flushPendingLastPage();
+                        if (!openDocIds.includes(docId)) {
+                          setOpenDocIds((prev) => [...prev, docId]);
+                        }
+                        const target = documents.find((d) => d.id === docId);
+                        const restoredPage =
+                          docLastPagesRef.current.get(docId) ?? target?.lastPage ?? 1;
+                        setPageJumpRequest(null);
+                        setActiveDocId(docId);
+                        setCurrentPage(restoredPage);
+                      }}
+                      onOpenInSplit={(docId) => {
+                        if (!enabledPlugins['split-view']) return;
+                        if (!activeDocId) {
+                          if (!openDocIds.includes(docId)) {
+                            setOpenDocIds((prev) => [...prev, docId]);
+                          }
+                          const target = documents.find((d) => d.id === docId);
+                          setActiveDocId(docId);
+                          setCurrentPage(target?.lastPage || 1);
+                        }
+                        setSplitDocRequest({ docId, nonce: Date.now() + Math.random() });
+                        setActivePluginId('split-view');
+                        setLibraryOpen(false);
+                      }}
+                      onDeleteDocument={handleDeleteDocument}
+                      onMoveDocumentsToFolder={handleMoveDocumentsToFolder}
+                    />
+                  </Suspense>
+                )}
+
+                {activeDocId && (
+                  <SharedReaderToolsProvider toolbarPortalEl={isSplitViewActive ? sharedToolbarEl : null}>
+                    <div className="flex-1 min-w-0 h-full flex flex-col relative overflow-hidden">
+                      {isSplitViewActive && (
+                        <div
+                          ref={setSharedToolbarEl}
+                          data-ui-id="shared-split-toolbar-host"
+                          className="shrink-0 w-full z-30"
+                        />
+                      )}
+                      {pdfToolsOpen && activeDoc && (
+                        <PdfToolsPopover
+                          doc={activeDoc}
+                          allDocs={documents}
+                          currentPage={currentPage}
+                          highlights={highlights}
+                          inkStrokes={inkStrokes}
+                          focusPins={focusPins}
+                          zenMode={zenMode}
+                          onToggleZenMode={() => {
+                            setZenMode((z) => {
+                              const next = !z;
+                              if (next) {
+                                setLeftPaneOpen(false);
+                                setRightPaneOpen(false);
+                              }
+                              return next;
+                            });
+                          }}
+                          onRotateCurrentPage={() => {
+                            rotatePageClockwise(activeDoc.id, currentPage);
+                            setRotationVersion((v) => v + 1);
+                          }}
+                          onImportGeneratedFiles={async (files) => {
+                            await handleImportFiles(files);
+                            setMarginNoteVersion((v) => v + 1);
+                          }}
+                          onClose={() => {
+                            setPdfToolsOpen(false);
+                            setMarginNoteVersion((v) => v + 1);
+                          }}
+                        />
+                      )}
+                      <div
+                        ref={docSpaceRef}
+                        data-ui-id="document-split-space"
+                        className={`flex-1 min-w-0 min-h-0 flex overflow-hidden ${
+                          isSplitViewActive && splitOrientation === 'vertical'
+                            ? 'flex-col'
+                            : 'flex-row'
+                        }`}
+                      >
+                    <div
+                      style={isSplitViewActive ? { flex: `${splitRatio} 1 0%` } : undefined}
+                      className={
+                        isSplitViewActive
+                          ? 'min-w-0 min-h-0 flex overflow-hidden'
+                          : 'flex-1 min-w-0 h-full flex overflow-hidden'
+                      }
+                    >
+                      <div className="flex-1 min-w-0 h-full flex overflow-hidden">
+                        <CenterCanvas
                 doc={activeDoc}
             aiEnabled={aiEnabled}
             currentPage={currentPage}
@@ -2707,6 +2994,8 @@ export default function App() {
             requestedSnipMode={requestedSnipMode}
             captureMode={captureMode}
             shortcutSignal={shortcutSignal}
+            isActivePane={!isSplitViewActive || focusedSplitPane === 'main'}
+            onPaneFocus={() => setFocusedSplitPane('main')}
             onSelectCaptureMode={handleSelectCaptureMode}
             onCreateExcerpt={handleCreateExcerpt}
             onClearRequestedDragTool={() => setRequestedDragTool('none')}
@@ -2750,6 +3039,7 @@ export default function App() {
             onRemoveFocusPin={handleRemoveFocusPin}
             onCaptureTextToFront={handleCaptureTextToFront}
             onCaptureTextToBack={handleCaptureTextToBack}
+            onQuickCreateCard={handleQuickCreateLookupCard}
             onQuickClozeFromSelection={handleQuickClozeFromSelection}
             onCreateImageCard={handleCreateImageCard}
             onAttachSnipToDraft={handleAttachSnipToDraft}
@@ -2761,6 +3051,23 @@ export default function App() {
             onSelectionAiMakeCard={handleSelectionAiMakeCard}
             onSwipeEdgeLeft={() => setLeftPaneOpen(true)}
             onSwipeEdgeRight={() => setRightPaneOpen(true)}
+            canGoBack={jumpHistory.index > 0}
+            canGoForward={jumpHistory.index < jumpHistory.entries.length - 1}
+            onGoBack={handleGoBackJump}
+            onGoForward={handleGoForwardJump}
+            canRedoInk={inkRedoStack.length > 0}
+            onRedoInk={handleRedoInkStroke}
+            pdfToolsOpen={pdfToolsOpen}
+            onTogglePdfTools={() => setPdfToolsOpen((v) => !v)}
+            rotationVersion={rotationVersion}
+            marginNoteVersion={marginNoteVersion}
+            activeFocusLabel={
+              isSplitViewActive
+                ? focusedSplitPane === 'split'
+                  ? 'Right'
+                  : 'Left'
+                : null
+            }
             toolbarPluginsSlot={
               <PinnedPluginStrip
                 placement="toolbar"
@@ -2773,8 +3080,137 @@ export default function App() {
               />
             }
               />
-            </div>
-          )}
+                  </div>
+                </div>
+
+                {isSplitViewActive && (
+                  <>
+                    <div
+                      role="separator"
+                      aria-orientation={splitOrientation === 'vertical' ? 'horizontal' : 'vertical'}
+                      aria-label="Resize split document view"
+                      title="Drag to resize · Double-click to reset 50/50"
+                      onPointerDown={startSplitDrag}
+                      onPointerMove={moveSplitDrag}
+                      onPointerUp={endSplitDrag}
+                      onPointerCancel={endSplitDrag}
+                      onDoubleClick={() => {
+                        setSplitRatio(0.5);
+                        try {
+                          window.localStorage.setItem('lexicon-split-ratio-v1', '0.5');
+                        } catch {
+                          // ignore storage errors
+                        }
+                      }}
+                      className={
+                        splitOrientation === 'vertical'
+                          ? 'h-1 w-full shrink-0 bg-metro-border hover:bg-metro-accent active:bg-metro-accent cursor-row-resize touch-none select-none'
+                          : 'w-1 shrink-0 bg-metro-border hover:bg-metro-accent active:bg-metro-accent cursor-col-resize touch-none select-none'
+                      }
+                    />
+                    <div
+                      data-ui-id="plugin-host-split-view"
+                      style={{ flex: `${1 - splitRatio} 1 0%` }}
+                      className="min-w-0 min-h-0 flex flex-col overflow-hidden bg-metro-bg"
+                    >
+                      <Suspense
+                        fallback={
+                          <div className="flex-1 flex items-center justify-center text-metro-muted">
+                            <span className="text-xs font-mono">Loading split view…</span>
+                          </div>
+                        }
+                      >
+                        <SplitViewPlugin
+                          ctx={pluginContext}
+                          requestedDoc={splitDocRequest}
+                          onDocChange={setSplitDocId}
+                          orientation={splitOrientation}
+                          onToggleOrientation={handleToggleSplitOrientation}
+                          cards={allDeckCards}
+                          onRateCard={handleRateFlashcard}
+                          rotationVersion={rotationVersion}
+                          aiEnabled={aiEnabled}
+                          toolbarPosition={settings.toolbarPosition ?? 'fixed'}
+                          writingConfig={settings.writing}
+                          availableTags={workspaceTags}
+                          captureMode={captureMode}
+                          requestedDragTool={requestedDragTool}
+                          requestedSnipMode={requestedSnipMode}
+                          shortcutSignal={shortcutSignal}
+                          isActivePane={focusedSplitPane === 'split'}
+                          onPaneFocus={() => setFocusedSplitPane('split')}
+                          onSelectCaptureMode={handleSelectCaptureMode}
+                          onClearRequestedDragTool={() => setRequestedDragTool('none')}
+                          onChangePageCrop={(pageCrop: PageCropConfig) =>
+                            persistSettings({ ...settings, pageCrop })
+                          }
+                          onChangeWritingConfig={(writing: WritingConfig) =>
+                            persistSettings({ ...settings, writing })
+                          }
+                          onOpenToolsInfo={() => setToolsInfoOpen(true)}
+                          onOpenLibrary={() => setLibraryOpen(true)}
+                          onOpenSearch={() => setSearchOpen(true)}
+                          activeDraftHint={activeDraftHint}
+                          savedCardToast={savedCardToast}
+                          onOpenDraftEditor={() => {
+                            setLeftPaneOpen(true);
+                            setFlashcardTab('create');
+                          }}
+                          onDiscardDraft={() => setCardDraft(createEmptyDraft(currentPage, 'qa'))}
+                          onEditSavedCard={handleEditSavedCard}
+                          onUndoSavedCard={handleUndoSavedCard}
+                          onDismissToast={() => setSavedCardToast(null)}
+                          activeHighlights={highlights}
+                          activeFocusPins={focusPins}
+                          activeInkStrokes={inkStrokes}
+                          onActiveCreateHighlight={handleCreateHighlight}
+                          onActiveUpdateHighlightNote={handleUpdateHighlightNote}
+                          onActiveToggleHighlightTag={handleToggleHighlightTag}
+                          onActiveDeleteHighlight={handleDeleteHighlight}
+                          onActiveAddFocusPin={handleAddFocusPin}
+                          onActiveTogglePinTag={handleTogglePinTag}
+                          onActiveRemoveFocusPin={handleRemoveFocusPin}
+                          onActiveSaveInkStroke={handleSaveInkStroke}
+                          onActiveDeleteInkStroke={handleDeleteInkStroke}
+                          onActiveClearInkPage={handleClearInkPage}
+                          onCreateExcerpt={handleCreateExcerpt}
+                          onCaptureTextToFront={handleCaptureTextToFront}
+                          onCaptureTextToBack={handleCaptureTextToBack}
+                          onQuickCreateCard={handleQuickCreateLookupCard}
+                          onQuickClozeFromSelection={handleQuickClozeFromSelection}
+                          onCreateImageCard={handleCreateImageCard}
+                          onAttachSnipToDraft={handleAttachSnipToDraft}
+                          onCreateOcclusionCard={handleCreateOcclusionCard}
+                          onSelectionAiQuery={handleSelectionAiQuery}
+                          onSelectionAiMakeCard={handleSelectionAiMakeCard}
+                          onSwapWithMain={(nextMainId, nextMainPage) => {
+                            const prevMainId = activeDocId;
+                            if (!prevMainId || nextMainId === prevMainId) return;
+                            flushPendingLastPage();
+                            if (!openDocIds.includes(nextMainId)) {
+                              setOpenDocIds((prev) => [...prev, nextMainId]);
+                            }
+                            setPageJumpRequest(null);
+                            setActiveDocId(nextMainId);
+                            setCurrentPage(nextMainPage);
+                            setSplitDocRequest({ docId: prevMainId, nonce: Date.now() + Math.random() });
+                          }}
+                          onClose={() => {
+                            setFocusedSplitPane('main');
+                            setActivePluginId(null);
+                          }}
+                        />
+                      </Suspense>
+                    </div>
+                  </>
+                )}
+                      </div>
+                    </div>
+                  </SharedReaderToolsProvider>
+                )}
+              </>
+            );
+          })()}
 
           {/* PANE 3: OPTIONAL RIGHT STUDY DRAWER (OUTLINE & MARKS) */}
           {rightPaneOpen && (
@@ -2987,6 +3423,11 @@ export default function App() {
             open={searchOpen}
             documents={documents}
             activeDocId={activeDocId}
+            openDocIds={
+              splitDocId && activePluginId === 'split-view'
+                ? Array.from(new Set([...openDocIds, splitDocId]))
+                : openDocIds
+            }
             onClose={() => setSearchOpen(false)}
             onJumpToResult={handleJumpToTarget}
           />
@@ -3017,6 +3458,7 @@ export default function App() {
         activePluginId={activePluginId}
         enabledPlugins={enabledPlugins}
         ctx={pluginContext}
+        suppressDrawerRight
         onClose={() => setActivePluginId(null)}
       />
 

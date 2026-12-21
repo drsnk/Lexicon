@@ -2,13 +2,16 @@ import {
   getAllFlashcards,
   getAllFocusPins,
   getAllHighlights,
+  getAllInkStrokes,
   getStudyPageInfo,
   saveFlashcard,
   saveFocusPin,
   saveHighlight,
+  saveInkStroke,
   type FlashcardRecord,
   type FocusPinRecord,
   type HighlightRecord,
+  type InkStrokeRecord,
   type LexiconDocument,
 } from '../../db/schema';
 import {
@@ -17,6 +20,27 @@ import {
   type DocBookmarkStore,
 } from '../bookmarks/storage';
 import { addSavedDeck, loadSavedDecks, normalizeDeckPath } from '../../utils/deckUtils';
+import {
+  getCustomMedicalEntries,
+  importCustomMedicalEntries,
+  type MedicalDictionaryEntry,
+} from '../../utils/medicalLookup';
+import {
+  getSavedGlossaryItems,
+  toggleSavedGlossaryItem,
+  isTermInGlossary,
+  type SavedGlossaryItem,
+} from '../../utils/savedGlossary';
+import {
+  importMarginNotes,
+  loadAllMarginNotes,
+  type MarginNote,
+} from '../../features/reader/marginNotes';
+import {
+  loadCardStatusStore,
+  saveCardStatusStore,
+  type CardStatusStore,
+} from '../../features/study/cardStatus';
 
 function triggerDownload(filename: string, content: string, mime: string): void {
   const blob = new Blob([content], { type: mime });
@@ -49,7 +73,7 @@ export function exportDocHighlightsToMarkdown(
       const pLabel = getStudyPageInfo(doc, h.page).label;
       const tags = (h.tags ?? []).map((t) => `#${t}`).join(' ');
       lines.push(`> ${h.text.replace(/\n+/g, '\n> ')}  `);
-      lines.push(`> — *p. ${pLabel}*${tags ? ` ${tags}` : ''}`);
+      lines.push(`> — *p. ${pLabel}* (${h.color})${tags ? ` ${tags}` : ''}`);
       if (h.note.trim()) {
         lines.push('', `**Note:** ${h.note.trim()}`);
       }
@@ -91,12 +115,19 @@ export function exportFlashcardsToAnkiTsv(
   for (const c of cards) {
     const doc = docMap.get(c.docId);
     const pLabel = doc ? getStudyPageInfo(doc, c.page).label : String(c.page);
-    const front = escapeTsv(c.front || c.sourceQuote || '');
+    const frontText = c.front || c.sourceQuote || '';
+    const occlusionNote =
+      c.type === 'image-occlusion' && c.occlusionLabels?.length
+        ? `\n[Occlusion labels: ${c.occlusionLabels.filter(Boolean).join(', ')}]`
+        : '';
+    const front = escapeTsv(frontText);
     const backMeta = doc ? `${doc.title} (p. ${pLabel})` : `p. ${pLabel}`;
     const back = escapeTsv(
-      c.back ? `${c.back}\n${backMeta}` : backMeta
+      `${c.back || ''}${occlusionNote}${c.back || occlusionNote ? '\n' : ''}${backMeta}`
     );
     const tagList = (c.tags ?? []).map((t) => t.replace(/\s+/g, '_'));
+    if (c.type === 'cloze') tagList.push('type::cloze');
+    if (c.type === 'image-occlusion') tagList.push('type::occlusion');
     const cleanDeck = normalizeDeckPath(c.deck);
     if (cleanDeck) {
       tagList.push(`deck::${cleanDeck.replace(/\s+/g, '_')}`);
@@ -112,29 +143,40 @@ export function exportFlashcardsToAnkiTsv(
 }
 
 interface WorkspaceBackup {
-  version: 1;
+  version: 2;
   exportedAt: string;
   highlights: HighlightRecord[];
   focusPins: FocusPinRecord[];
   flashcards: FlashcardRecord[];
+  inkStrokes?: InkStrokeRecord[];
   bookmarks: Record<string, DocBookmarkStore>;
   decks?: string[];
+  customDictionary?: MedicalDictionaryEntry[];
+  savedGlossary?: SavedGlossaryItem[];
+  marginNotes?: MarginNote[];
+  cardStatus?: CardStatusStore;
 }
 
 export async function exportWorkspaceBackupJson(): Promise<void> {
-  const [highlights, focusPins, flashcards] = await Promise.all([
+  const [highlights, focusPins, flashcards, inkStrokes] = await Promise.all([
     getAllHighlights(),
     getAllFocusPins(),
     getAllFlashcards(),
+    getAllInkStrokes(),
   ]);
   const backup: WorkspaceBackup = {
-    version: 1,
+    version: 2,
     exportedAt: new Date().toISOString(),
     highlights,
     focusPins,
     flashcards,
+    inkStrokes,
     bookmarks: exportBookmarksStore(),
     decks: loadSavedDecks(),
+    customDictionary: getCustomMedicalEntries(),
+    savedGlossary: getSavedGlossaryItems(),
+    marginNotes: loadAllMarginNotes(),
+    cardStatus: loadCardStatusStore(),
   };
   triggerDownload(
     `lexicon_backup_${new Date().toISOString().slice(0, 10)}.json`,
@@ -145,7 +187,7 @@ export async function exportWorkspaceBackupJson(): Promise<void> {
 
 export async function restoreWorkspaceBackupJson(
   file: File
-): Promise<{ highlights: number; pins: number; cards: number }> {
+): Promise<{ highlights: number; pins: number; cards: number; strokes: number }> {
   const text = await file.text();
   const parsed = JSON.parse(text) as Partial<WorkspaceBackup>;
   if (!parsed || typeof parsed !== 'object') {
@@ -182,6 +224,16 @@ export async function restoreWorkspaceBackupJson(
     }
   }
 
+  let strokeCount = 0;
+  if (Array.isArray(parsed.inkStrokes)) {
+    for (const s of parsed.inkStrokes) {
+      if (s?.id && s?.docId) {
+        await saveInkStroke(s);
+        strokeCount += 1;
+      }
+    }
+  }
+
   if (parsed.bookmarks && typeof parsed.bookmarks === 'object') {
     importBookmarksStore(parsed.bookmarks);
   }
@@ -192,5 +244,38 @@ export async function restoreWorkspaceBackupJson(
     }
   }
 
-  return { highlights: hlCount, pins: pinCount, cards: cardCount };
+  if (Array.isArray(parsed.customDictionary)) {
+    importCustomMedicalEntries(parsed.customDictionary);
+  }
+
+  if (Array.isArray(parsed.savedGlossary)) {
+    for (const g of parsed.savedGlossary) {
+      if (g?.term && g?.definition && !isTermInGlossary(g.term)) {
+        toggleSavedGlossaryItem({
+          term: g.term,
+          category: g.category || 'Medical',
+          definition: g.definition,
+          keyFact: g.keyFact,
+          docId: g.docId,
+          page: g.page,
+        });
+      }
+    }
+  }
+
+  if (Array.isArray(parsed.marginNotes)) {
+    importMarginNotes(parsed.marginNotes);
+  }
+
+  if (parsed.cardStatus && typeof parsed.cardStatus === 'object') {
+    saveCardStatusStore({
+      suspended: Array.isArray(parsed.cardStatus.suspended) ? parsed.cardStatus.suspended : [],
+      buried:
+        parsed.cardStatus.buried && typeof parsed.cardStatus.buried === 'object'
+          ? parsed.cardStatus.buried
+          : {},
+    });
+  }
+
+  return { highlights: hlCount, pins: pinCount, cards: cardCount, strokes: strokeCount };
 }

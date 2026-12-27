@@ -105,7 +105,6 @@ import {
   buildWordRangeAtCaret,
   compareTextCarets,
   detectAutoCropMargins,
-  mergeSameLineHighlightRects,
   rectsOverlap,
   resolveDirectTextCaret,
   resolveTextCaret,
@@ -113,6 +112,11 @@ import {
   type TextCaretPoint,
   type TextRunMetric,
 } from './reader/readerHelpers';
+import {
+  computeNormalizedGlyphBounds,
+  computeSpanScaleX,
+  getNormalizedRangeRects,
+} from '../features/reader/textHighlightGeometry';
 
 const EMPTY_HIGHLIGHTS: HighlightRecord[] = [];
 const EMPTY_PINS: FocusPinRecord[] = [];
@@ -701,38 +705,39 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
             const tx = pdfjsLib.Util.transform(viewport.transform, item.transform);
             const fontHeight = Math.hypot(tx[2], tx[3]) || Math.abs(tx[0]) || 12;
             const left = tx[4];
-            const top = tx[5] - fontHeight;
+            const baselineY = tx[5];
             const spanW = item.width > 0 ? item.width * scale : fontHeight * item.str.length * 0.52;
+            const glyph = computeNormalizedGlyphBounds(baselineY, fontHeight, viewport.height);
 
-            // Use exact % coordinates so textLayer scales cleanly with surfaceRef at any zoom
+            // Use exact % coordinates + scaleX matching the real PDF glyph width so character
+            // selection offsets and highlight boxes stay pixel-locked to the rendered text.
             span.style.left = `${(left / viewport.width) * 100}%`;
-            span.style.top = `${(top / viewport.height) * 100}%`;
+            span.style.top = `${glyph.top * 100}%`;
             span.style.fontSize = `${fontHeight}px`;
+            span.style.lineHeight = '1';
             span.style.fontFamily = 'sans-serif';
-            if (item.width > 0) {
-              span.style.width = `${(spanW / viewport.width) * 100}%`;
-              span.style.display = 'inline-block';
+            span.style.display = 'inline-block';
+            span.dataset.gt = glyph.top.toFixed(5);
+            span.dataset.gh = glyph.height.toFixed(5);
+            if (item.width > 0 && Math.abs(tx[1]) < 0.01) {
+              const scaleX = computeSpanScaleX(item.str, fontHeight, spanW);
+              if (Math.abs(scaleX - 1) > 0.015) {
+                span.style.transform = `scaleX(${scaleX.toFixed(4)})`;
+              }
             }
             frag.appendChild(span);
 
             if (item.str.trim().length > 0 && viewport.width > 0 && viewport.height > 0) {
-              // Center precisely on visual glyph bounds (cap-height to descender) so highlights hug
-              // every font size cleanly from footnotes to headings without riding above the text.
-              const baselineY = tx[5];
-              const glyphTop = baselineY - fontHeight * 0.84;
-              const glyphBottom = baselineY + fontHeight * 0.22;
-              const normY = glyphTop / viewport.height;
-              const normH = (glyphBottom - glyphTop) / viewport.height;
               const normX = left / viewport.width;
               const normW = spanW / viewport.width;
               runs.push({
                 x: normX,
-                y: normY,
+                y: glyph.top,
                 w: normW,
-                h: normH,
-                centerY: (glyphTop + glyphBottom) / 2 / viewport.height,
+                h: glyph.height,
+                centerY: glyph.centerY,
               });
-              heights.push(normH);
+              heights.push(glyph.height);
             }
           }
 
@@ -1151,17 +1156,8 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
             range.setEnd(end.node, end.offset);
             activeDrag.liveRange = range;
             const pageBox = surf.getBoundingClientRect();
-            const rawRects: NormalizedRect[] = Array.from(range.getClientRects())
-              .filter((r) => r.width > 1 && r.height > 1)
-              .map((r) => ({
-                x: Math.max(0, Math.min(1, (r.left - pageBox.left) / pageBox.width)),
-                y: Math.max(0, Math.min(1, (r.top - pageBox.top) / pageBox.height)),
-                w: Math.max(0.01, Math.min(1, r.width / pageBox.width)),
-                h: Math.max(0.008, Math.min(1, r.height / pageBox.height)),
-              }));
-            setLiveSelectionRects(
-              rawRects.length > 0 ? mergeSameLineHighlightRects(rawRects) : null
-            );
+            const liveRects = getNormalizedRangeRects(range, pageBox);
+            setLiveSelectionRects(liveRects.length > 0 ? liveRects : null);
           } catch {
             // ignore transient detached text node
           }
@@ -2944,24 +2940,14 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
         fallbackPage ??
         parseInt(surfaceEl.dataset.pageSurface || surfaceEl.dataset.pageNumber || '1', 10);
       const pageBox = surfaceEl.getBoundingClientRect();
-      const clientRects = Array.from(range.getClientRects()).filter(
-        (r) => r.width > 1 && r.height > 1
-      );
-      if (clientRects.length === 0) {
+      const rects = getNormalizedRangeRects(range, pageBox);
+      if (rects.length === 0) {
         setSelectionState(null);
         setSelectionAiOpen(false);
         setSelectionLookup(null);
         setSelectionLookupOpen(false);
         return;
       }
-
-      const rawRects: NormalizedRect[] = clientRects.map((r) => ({
-        x: Math.max(0, Math.min(1, (r.left - pageBox.left) / pageBox.width)),
-        y: Math.max(0, Math.min(1, (r.top - pageBox.top) / pageBox.height)),
-        w: Math.max(0.01, Math.min(1, r.width / pageBox.width)),
-        h: Math.max(0.008, Math.min(1, r.height / pageBox.height)),
-      }));
-      const rects = mergeSameLineHighlightRects(rawRects);
 
       const unionRect = range.getBoundingClientRect();
       const scrollEl = scrollContainerRef.current;
@@ -5162,8 +5148,8 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                 <button
                   type="button"
                   data-ui-id="ctx-card-cloze"
-                  title="Cloze"
-                  aria-label="Create Cloze flashcard"
+                  title="Edit as Cloze card"
+                  aria-label="Open Cloze card editor"
                   onClick={() => {
                     onQuickClozeFromSelection(
                       selectionState.text,

@@ -336,13 +336,25 @@ export function extractClozeAnswers(front: string): string[] {
   return answers;
 }
 
+export function getNextClozeIndex(text: string): number {
+  const existingMatches = Array.from(text.matchAll(/\{\{c(\d+)::/g));
+  return existingMatches.length > 0
+    ? Math.max(...existingMatches.map((m) => parseInt(m[1], 10) || 1)) + 1
+    : 1;
+}
+
+export function stripClozeMarkup(text: string): string {
+  return text.replace(/\{\{c\d+::([^}]+)\}\}/g, '$1');
+}
+
 /**
  * Wraps the selected range inside a textarea into a {{cN::...}} cloze deletion.
  */
 export function wrapSelectionAsCloze(
   text: string,
   selStart: number,
-  selEnd: number
+  selEnd: number,
+  forcedIndex?: number
 ): { nextText: string; clozeIndex: number } | null {
   if (selEnd <= selStart) return null;
   const selected = text.slice(selStart, selEnd).trim();
@@ -355,12 +367,10 @@ export function wrapSelectionAsCloze(
   const actualStart = selStart + leadSpaces;
   const actualEnd = selEnd - trailSpaces;
 
-  // Determine next cloze index (defaults to c1, or increments if user wants distinct blanks)
-  const existingMatches = Array.from(text.matchAll(/\{\{c(\d+)::/g));
   const nextIdx =
-    existingMatches.length > 0
-      ? Math.max(...existingMatches.map((m) => parseInt(m[1], 10) || 1)) + 1
-      : 1;
+    typeof forcedIndex === 'number' && forcedIndex >= 1
+      ? Math.floor(forcedIndex)
+      : getNextClozeIndex(text);
 
   const before = text.slice(0, actualStart);
   const after = text.slice(actualEnd);
@@ -374,6 +384,7 @@ export interface ClozeInteractiveToken {
   raw: string;
   display: string;
   isCloze: boolean;
+  clozeIndex?: number;
   isWord: boolean;
 }
 
@@ -385,9 +396,15 @@ export function tokenizeForTapCloze(text: string): ClozeInteractiveToken[] {
   const regex = /(\{\{c\d+::[^}]+\}\}|\S+|\s+)/g;
   const matches = text.match(regex) ?? [];
   return matches.map((part) => {
-    const clozeMatch = part.match(/^\{\{c\d+::([^}]+)\}\}$/);
+    const clozeMatch = part.match(/^\{\{c(\d+)::([^}]+)\}\}$/);
     if (clozeMatch) {
-      return { raw: part, display: clozeMatch[1], isCloze: true, isWord: true };
+      return {
+        raw: part,
+        display: clozeMatch[2],
+        isCloze: true,
+        clozeIndex: parseInt(clozeMatch[1], 10) || 1,
+        isWord: true,
+      };
     }
     const isWhitespace = /^\s+$/.test(part);
     return {
@@ -399,7 +416,11 @@ export function tokenizeForTapCloze(text: string): ClozeInteractiveToken[] {
   });
 }
 
-export function toggleTokenClozeAt(text: string, tokenIndex: number): string {
+export function toggleTokenClozeAt(
+  text: string,
+  tokenIndex: number,
+  clozeIndex = 1
+): string {
   const tokens = tokenizeForTapCloze(text);
   const target = tokens[tokenIndex];
   if (!target || !target.isWord) return text;
@@ -409,22 +430,28 @@ export function toggleTokenClozeAt(text: string, tokenIndex: number): string {
       ...target,
       raw: target.display,
       isCloze: false,
+      clozeIndex: undefined,
     };
   } else {
+    const safeIdx = Math.max(1, Math.floor(clozeIndex));
     // Preserve outer punctuation cleanly (e.g. "hippocampus," -> "{{c1::hippocampus}},")
-    const punctMatch = target.raw.match(/^([^A-Za-z0-9]*)([A-Za-z0-9][^A-Za-z0-9]*[A-Za-z0-9]|[A-Za-z0-9])([^A-Za-z0-9]*)$/);
+    const punctMatch = target.raw.match(
+      /^([^A-Za-z0-9]*)([A-Za-z0-9][^A-Za-z0-9]*[A-Za-z0-9]|[A-Za-z0-9])([^A-Za-z0-9]*)$/
+    );
     if (punctMatch) {
       const [, lead, core, trail] = punctMatch;
       tokens[tokenIndex] = {
         ...target,
-        raw: `${lead}{{c1::${core}}}${trail}`,
+        raw: `${lead}{{c${safeIdx}::${core}}}${trail}`,
         isCloze: true,
+        clozeIndex: safeIdx,
       };
     } else {
       tokens[tokenIndex] = {
         ...target,
-        raw: `{{c1::${target.raw}}}`,
+        raw: `{{c${safeIdx}::${target.raw}}}`,
         isCloze: true,
+        clozeIndex: safeIdx,
       };
     }
   }

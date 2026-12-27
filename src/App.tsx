@@ -67,7 +67,6 @@ import {
 } from './utils/pdfProcessor';
 import {
   buildOcclusionCards,
-  buildSmartClozeFromSelection,
   createEmptyDraft,
   extractClozeAnswers,
   getCardTargetIndices,
@@ -1475,50 +1474,26 @@ export default function App() {
     [activeDeckPath, activeDoc, appendCardToState, cardDraft, showSavedToast]
   );
 
-  // Instant 1-tap Cloze creation from PDF text selection (auto-expands short phrase into surrounding sentence)
+  // Open the editable Cloze composer pre-filled with the exact selected text (no blind auto-blank)
   const handleQuickClozeFromSelection = useCallback(
-    async (text: string, page: number, rects: NormalizedRect[]) => {
+    (text: string, page: number, rects: NormalizedRect[]) => {
       if (!activeDoc) return;
-      const clean = text.trim();
+      const clean = text.replace(/\s+/g, ' ').trim();
       if (!clean) return;
 
-      let paragraphs =
-        (activeDoc.pages[page - 1]?.page === page
-          ? activeDoc.pages[page - 1]
-          : activeDoc.pages.find((p) => p.page === page)
-        )?.paragraphs ?? [];
-      if (paragraphs.length === 0) {
-        const stored = await getPageText(activeDoc.id, page).catch(() => undefined);
-        if (stored && stored.paragraphs.length > 0) {
-          paragraphs = stored.paragraphs;
-        }
-      }
-
-      const built = buildSmartClozeFromSelection(clean, paragraphs);
-      const now = Date.now();
-      const card: FlashcardRecord = {
-        id: `fc-clz-${now}-${Math.random().toString(36).slice(2, 5)}`,
-        docId: activeDoc.id,
+      setCardDraft({
+        ...createEmptyDraft(page, 'cloze'),
+        front: clean,
+        back: '',
+        sourceQuote: clean,
         page,
-        type: 'cloze',
-        front: built.front,
-        back: built.back,
-        sourceQuote: built.sourceQuote,
         bbox: rects[0],
-        tags: [],
-        deck: activeDeckPath,
-        interval: 1,
-        repetitions: 0,
-        easeFactor: 2.5,
-        dueDate: now - 1000,
-        lastReviewedAt: null,
-        createdAt: now,
-      };
-      await saveFlashcard(card);
-      appendCardToState(card);
-      showSavedToast(card.id, 'Cloze card', getStudyPageInfo(activeDoc, page).label);
+        deck: activeDeckPath ?? lastUsedDeck,
+      });
+      setFlashcardTab('create');
+      setLeftPaneOpen(true);
     },
-    [activeDeckPath, activeDoc, appendCardToState, showSavedToast]
+    [activeDeckPath, activeDoc, lastUsedDeck]
   );
 
   // Save snipped image directly as a unified Card (front or back image) without interrupting reading

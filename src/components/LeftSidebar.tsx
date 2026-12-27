@@ -53,15 +53,13 @@ import {
   type NormalizedRect,
   type SrsRating,
 } from '../db/schema';
+import { ClozeEditor } from '../features/study/ClozeEditor';
 import {
   extractClozeAnswers,
   getCardTargetIndices,
   getOcclusionBuckets,
   normalizeOcclusionGroups,
   OCCLUSION_MODE_OPTIONS,
-  tokenizeForTapCloze,
-  toggleTokenClozeAt,
-  wrapSelectionAsCloze,
   type ComposerCardType,
   type FlashcardDraft,
 } from '../utils/flashcardUtils';
@@ -185,7 +183,6 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
   const [revealedClozes, setRevealedClozes] = useState<Set<number>>(new Set());
 
   // Create state
-  const clozeTextareaRef = useRef<HTMLTextAreaElement>(null);
   const backTextareaRef = useRef<HTMLTextAreaElement>(null);
   const imageUploadRef = useRef<HTMLInputElement>(null);
   const inlineOccRef = useRef<HTMLDivElement>(null);
@@ -194,7 +191,6 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
   const [inlineOccPeek, setInlineOccPeek] = useState(false);
   const [selectedInlineMaskIdx, setSelectedInlineMaskIdx] = useState<number | null>(null);
   const [peekOtherMasks, setPeekOtherMasks] = useState(false);
-  const [clozeHint, setClozeHint] = useState<string | null>(null);
   const [pasteNotice, setPasteNotice] = useState<string | null>(null);
 
   const now = useMemo(() => Date.now(), [flashcards]);
@@ -451,29 +447,6 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
       // ignore invalid clipboard image
     }
   };
-
-  const handleWrapClozeSelection = () => {
-    const el = clozeTextareaRef.current;
-    if (!el) return;
-    const res = wrapSelectionAsCloze(draft.front, el.selectionStart, el.selectionEnd);
-    if (!res) {
-      setClozeHint('Select a word or phrase inside the text box, or tap any word below.');
-      window.setTimeout(() => setClozeHint(null), 2600);
-      return;
-    }
-    const answers = extractClozeAnswers(res.nextText);
-    onChangeDraft({
-      ...draft,
-      front: res.nextText,
-      back: draft.back.trim() ? draft.back : answers.join(', '),
-    });
-    setClozeHint(null);
-  };
-
-  const clozeTokens = useMemo(
-    () => (draft.type === 'cloze' && draft.front.trim() ? tokenizeForTapCloze(draft.front) : []),
-    [draft.type, draft.front]
-  );
 
   const canSaveDraft = useMemo(() => {
     if (!doc) return false;
@@ -1370,76 +1343,10 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
           {/* MODE B: CLOZE */}
           {draft.type === 'cloze' && (
             <div className="space-y-2.5">
-              <div className="space-y-1.5">
-                <div className="flex items-center justify-end">
-                  <button
-                    type="button"
-                    onClick={handleWrapClozeSelection}
-                    title="Hide selected phrase as cloze"
-                    aria-label="Hide selected phrase as cloze"
-                    className="h-6 px-2 border border-metro-accent bg-metro-accent-soft text-metro-accent hover:bg-metro-accent hover:text-metro-accent-ink text-[10px] font-mono font-bold rounded-[2px] flex items-center gap-1 cursor-pointer whitespace-nowrap"
-                  >
-                    <EyeOff className="w-3 h-3" />
-                    <span>[…]</span>
-                  </button>
-                </div>
-                <textarea
-                  ref={clozeTextareaRef}
-                  rows={4}
-                  value={draft.front}
-                  onChange={(e) => onChangeDraft({ ...draft, front: e.target.value })}
-                  placeholder="Cloze..."
-                  aria-label="Cloze statement"
-                  className="w-full p-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] resize-y focus:outline-none focus:border-metro-accent"
-                />
-                {clozeHint && (
-                  <p className="text-[10px] text-metro-accent">{clozeHint}</p>
-                )}
-              </div>
-
-              {clozeTokens.length > 0 && (
-                <div className="p-2 border border-metro-border bg-metro-surface rounded-[2px] text-xs leading-loose flex flex-wrap gap-y-1">
-                  {clozeTokens.map((tok, i) => {
-                    if (!tok.isWord) {
-                      return (
-                        <span key={i} className="whitespace-pre">
-                          {tok.display}
-                        </span>
-                      );
-                    }
-                    return (
-                      <button
-                        key={i}
-                        type="button"
-                        onClick={() => {
-                          const updated = toggleTokenClozeAt(draft.front, i);
-                          const answers = extractClozeAnswers(updated);
-                          onChangeDraft({
-                            ...draft,
-                            front: updated,
-                            back: answers.join(', '),
-                          });
-                        }}
-                        className={`px-1 rounded-[2px] transition-colors cursor-pointer ${
-                          tok.isCloze
-                            ? 'bg-metro-accent text-metro-accent-ink font-semibold'
-                            : 'hover:bg-metro-accent-soft text-metro-ink'
-                        }`}
-                      >
-                        {tok.display}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-
-              <input
-                type="text"
-                value={draft.back}
-                onChange={(e) => onChangeDraft({ ...draft, back: e.target.value })}
-                placeholder="Note..."
-                aria-label="Extra note"
-                className="w-full h-8 px-2 text-xs bg-metro-surface border border-metro-border text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent"
+              <ClozeEditor
+                front={draft.front}
+                back={draft.back}
+                onChange={({ front, back }) => onChangeDraft({ ...draft, front, back })}
               />
 
               <CardImageSlot

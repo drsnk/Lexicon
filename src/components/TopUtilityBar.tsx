@@ -9,7 +9,6 @@ import {
   Settings,
   ScrollText,
   FileText,
-  GraduationCap,
   Search,
   ListX,
 } from 'lucide-react';
@@ -30,7 +29,6 @@ interface TopUtilityBarProps {
   onOpenLibrary: () => void;
   onToggleLeftPane: () => void;
   onToggleRightPane: () => void;
-  onOpenStudyMode: () => void;
   searchOpen?: boolean;
   onToggleSearch: () => void;
   onSelectDocTab: (docId: string) => void;
@@ -60,7 +58,6 @@ const TopUtilityBarInner: React.FC<TopUtilityBarProps> = ({
   onOpenLibrary,
   onToggleLeftPane,
   onToggleRightPane,
-  onOpenStudyMode,
   searchOpen = false,
   onToggleSearch,
   onSelectDocTab,
@@ -98,30 +95,29 @@ const TopUtilityBarInner: React.FC<TopUtilityBarProps> = ({
           type="button"
           data-ui-id="toggle-left-pane"
           onClick={onToggleLeftPane}
-          title={leftPaneOpen ? 'Hide Flashcards' : 'Flashcards'}
-          aria-label={leftPaneOpen ? 'Hide Flashcards Panel' : 'Show Flashcards Panel'}
+          title={
+            totalDueCount > 0
+              ? `Flashcards & Study (${totalDueCount} due)`
+              : 'Flashcards & Study'
+          }
+          aria-label={
+            totalDueCount > 0
+              ? `Toggle Flashcards and Study panel (${totalDueCount} due)`
+              : 'Toggle Flashcards and Study panel'
+          }
           aria-pressed={leftPaneOpen}
-          className={`${iconBtnBase} ${
+          className={`${iconBtnBase} relative ${
             leftPaneOpen
               ? 'bg-metro-accent text-metro-accent-ink'
               : 'text-metro-muted hover:text-metro-ink hover:bg-metro-surface-alt'
           }`}
         >
           <Layers className="w-4 h-4" />
-        </button>
-
-        <button
-          type="button"
-          data-ui-id="btn-study-mode"
-          onClick={onOpenStudyMode}
-          title={totalDueCount > 0 ? `Study Mode (${totalDueCount} due)` : 'Study Mode'}
-          aria-label={totalDueCount > 0 ? `Open Study Mode (${totalDueCount} due)` : 'Open Study Mode'}
-          className={`${iconBtnBase} relative text-metro-muted hover:text-metro-ink hover:bg-metro-surface-alt`}
-        >
-          <GraduationCap className="w-4 h-4" />
           {totalDueCount > 0 && (
             <span
-              className="absolute top-1 right-1 w-1.5 h-1.5 rounded-full bg-metro-accent"
+              className={`absolute top-1 right-1 w-1.5 h-1.5 rounded-full ${
+                leftPaneOpen ? 'bg-metro-accent-ink' : 'bg-metro-accent'
+              }`}
               aria-hidden="true"
             />
           )}

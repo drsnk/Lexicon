@@ -1,6 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  ChevronDown,
   ChevronRight,
   Folder,
   FolderOpen,
@@ -13,7 +14,7 @@ import {
 import type { FlashcardRecord } from '../db/schema';
 import {
   buildDeckTree,
-  collectAllDeckPaths,
+  collectDeckSuggestions,
   DEFAULT_DECK_FILTER,
   getParentDeckPath,
   normalizeDeckPath,
@@ -440,51 +441,227 @@ interface DeckInputProps {
   cards: FlashcardRecord[];
   savedDecks: string[];
   onChange: (nextDeck: string) => void;
+  onCreateDeck?: (deckPath: string) => void;
 }
 
 /**
- * Sleek single-line Deck/Subdeck input inside the Create/Edit card composer.
- * Uses native datalist suggestions so typing "Anatomy::Heart" creates subdecks effortlessly.
+ * Custom inline Deck/Subdeck autocomplete input inside the Create/Edit card composer.
+ * Replaces native <datalist> so suggestions are consistent across desktop, iPad, and iframes,
+ * with keyboard navigation, hierarchical display, General option, and instant subdeck creation.
  */
 export const DeckInput: React.FC<DeckInputProps> = ({
   value,
   cards,
   savedDecks,
   onChange,
+  onCreateDeck,
 }) => {
-  const options = useMemo(
-    () => collectAllDeckPaths(cards, savedDecks),
-    [cards, savedDecks]
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const [open, setOpen] = useState(false);
+  const [highlightIdx, setHighlightIdx] = useState(0);
+
+  const suggestions = useMemo(
+    () => collectDeckSuggestions(cards, savedDecks, value),
+    [cards, savedDecks, value]
   );
 
+  const normalizedValue = normalizeDeckPath(value);
+  const exactExists = useMemo(
+    () =>
+      Boolean(normalizedValue) &&
+      suggestions.some((s) => s.toLowerCase() === normalizedValue.toLowerCase()),
+    [normalizedValue, suggestions]
+  );
+
+  const menuItems = useMemo(() => {
+    const items: Array<{ kind: 'create' | 'deck' | 'general'; value: string; label: string }> = [];
+    if (normalizedValue && !exactExists) {
+      items.push({
+        kind: 'create',
+        value: normalizedValue,
+        label: `Create “${normalizedValue.split('::').join(' ▸ ')}”`,
+      });
+    }
+    for (const path of suggestions) {
+      items.push({
+        kind: 'deck',
+        value: path,
+        label: path.split('::').join(' ▸ '),
+      });
+    }
+    items.push({ kind: 'general', value: '', label: 'General (no deck)' });
+    return items;
+  }, [normalizedValue, exactExists, suggestions]);
+
+  useEffect(() => {
+    setHighlightIdx(0);
+  }, [value, open]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onPointerDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    return () => document.removeEventListener('mousedown', onPointerDown);
+  }, [open]);
+
+  const pickItem = (item: { kind: 'create' | 'deck' | 'general'; value: string }) => {
+    if (item.kind === 'create' && item.value) {
+      onCreateDeck?.(item.value);
+    }
+    onChange(item.value);
+    setOpen(false);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (!open && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+      e.preventDefault();
+      setOpen(true);
+      return;
+    }
+    if (!open) return;
+
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setHighlightIdx((i) => Math.min(menuItems.length - 1, i + 1));
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHighlightIdx((i) => Math.max(0, i - 1));
+    } else if (e.key === 'Enter') {
+      if (menuItems[highlightIdx]) {
+        e.preventDefault();
+        pickItem(menuItems[highlightIdx]);
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      e.stopPropagation();
+      setOpen(false);
+    }
+  };
+
+  const appendSubdeckSeparator = () => {
+    const base = normalizeDeckPath(value);
+    if (!base) return;
+    onChange(`${base}::`);
+    setOpen(true);
+    inputRef.current?.focus();
+  };
+
   return (
-    <div className="flex items-center gap-1.5 h-7 px-2 border border-metro-border bg-metro-surface rounded-[2px]">
-      <Folder className="w-3.5 h-3.5 text-metro-accent shrink-0" />
-      <input
-        type="text"
-        list="lexicon-deck-options"
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        placeholder="Deck (use :: for subdeck)"
-        aria-label="Card deck or subdeck"
-        className="flex-1 min-w-0 bg-transparent text-[11px] text-metro-ink placeholder:text-metro-muted focus:outline-none"
-      />
-      {value && (
+    <div ref={wrapRef} className="relative">
+      <div
+        className={`flex items-center gap-1.5 h-7 px-2 border bg-metro-surface rounded-[2px] ${
+          open ? 'border-metro-accent' : 'border-metro-border'
+        }`}
+      >
+        <Folder className="w-3.5 h-3.5 text-metro-accent shrink-0" />
+        <input
+          ref={inputRef}
+          type="text"
+          value={value}
+          onFocus={() => setOpen(true)}
+          onChange={(e) => {
+            onChange(e.target.value);
+            if (!open) setOpen(true);
+          }}
+          onKeyDown={handleKeyDown}
+          placeholder="Deck (use :: for subdeck)"
+          aria-label="Card deck or subdeck"
+          aria-autocomplete="list"
+          aria-expanded={open}
+          role="combobox"
+          autoComplete="off"
+          className="flex-1 min-w-0 bg-transparent text-[11px] text-metro-ink placeholder:text-metro-muted focus:outline-none"
+        />
+        {normalizedValue && !value.endsWith('::') && (
+          <button
+            type="button"
+            onClick={appendSubdeckSeparator}
+            title="Add subdeck (append ::)"
+            aria-label="Append subdeck separator"
+            className="h-4 px-1 text-[9.5px] font-mono text-metro-muted hover:text-metro-accent hover:bg-metro-accent-soft rounded-[1px] cursor-pointer shrink-0"
+          >
+            ::
+          </button>
+        )}
+        {value && (
+          <button
+            type="button"
+            onClick={() => {
+              onChange('');
+              inputRef.current?.focus();
+            }}
+            title="Move to General deck"
+            aria-label="Clear deck"
+            className="text-metro-muted hover:text-metro-ink cursor-pointer shrink-0"
+          >
+            <X className="w-3 h-3" />
+          </button>
+        )}
         <button
           type="button"
-          onClick={() => onChange('')}
-          title="Move to General deck"
-          aria-label="Clear deck"
-          className="text-metro-muted hover:text-metro-ink cursor-pointer"
+          onClick={() => setOpen((v) => !v)}
+          title="Browse saved decks & subdecks"
+          aria-label="Toggle deck suggestions"
+          className="text-metro-muted hover:text-metro-ink cursor-pointer shrink-0"
         >
-          <X className="w-3 h-3" />
+          <ChevronDown
+            className={`w-3 h-3 transition-transform ${open ? 'rotate-180 text-metro-accent' : ''}`}
+          />
         </button>
+      </div>
+
+      {open && (
+        <div
+          role="listbox"
+          className="absolute left-0 right-0 bottom-full mb-1 z-30 border border-metro-border bg-metro-surface shadow-lg rounded-[2px] max-h-48 overflow-y-auto py-1"
+        >
+          {menuItems.map((item, idx) => {
+            const highlighted = idx === highlightIdx;
+            const isSelected =
+              item.kind === 'deck'
+                ? normalizedValue.toLowerCase() === item.value.toLowerCase()
+                : item.kind === 'general' && !normalizedValue;
+            return (
+              <button
+                key={`${item.kind}-${item.value}`}
+                type="button"
+                role="option"
+                aria-selected={isSelected}
+                onMouseEnter={() => setHighlightIdx(idx)}
+                onMouseDown={(e) => {
+                  // Prevent input blur before selection fires
+                  e.preventDefault();
+                  pickItem(item);
+                }}
+                className={`w-full px-2 py-1.5 text-left text-[11px] flex items-center justify-between gap-2 cursor-pointer ${
+                  highlighted
+                    ? 'bg-metro-accent-soft text-metro-ink'
+                    : isSelected
+                    ? 'text-metro-accent font-semibold'
+                    : item.kind === 'general'
+                    ? 'text-metro-muted'
+                    : 'text-metro-ink'
+                }`}
+              >
+                <span className="flex items-center gap-1.5 min-w-0 truncate">
+                  {item.kind === 'create' ? (
+                    <Plus className="w-3 h-3 text-metro-accent shrink-0" />
+                  ) : item.kind === 'deck' ? (
+                    <Folder className="w-3 h-3 text-metro-muted shrink-0" />
+                  ) : null}
+                  <span className="truncate">{item.label}</span>
+                </span>
+                {isSelected && <Check className="w-3 h-3 text-metro-accent shrink-0" />}
+              </button>
+            );
+          })}
+        </div>
       )}
-      <datalist id="lexicon-deck-options">
-        {options.map((path) => (
-          <option key={path} value={path} />
-        ))}
-      </datalist>
     </div>
   );
 };

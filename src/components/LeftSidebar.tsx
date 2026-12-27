@@ -15,18 +15,29 @@ import {
   Search,
   X,
   RotateCcw,
-  BookOpenCheck,
   Plus,
   LayoutGrid,
   TextCursorInput,
   Image as ImageIcon,
   ScanEye,
   Minus,
+  Maximize2,
   ChevronsUp,
   EyeOff as HideIcon,
-  GraduationCap,
   Focus,
+  Tag,
+  ChevronRight,
 } from 'lucide-react';
+import { CardsModeSwitch } from '../features/study/CardsModeSwitch';
+import {
+  buildScopedTagStats,
+  cardMatchesSelectedTags,
+  isTagSelected,
+  toggleTagSelection,
+  UNTAGGED_FILTER,
+  type TagMatchMode,
+} from '../features/study/studyFilters';
+import { loadCardStatusStore } from '../features/study/cardStatus';
 import {
   DEFAULT_SHORTCUTS,
   formatIntervalLabel,
@@ -98,6 +109,7 @@ interface LeftSidebarProps {
   shortcutsPaused?: boolean;
   shortcuts?: KeyboardShortcutsConfig;
   savedDecks?: string[];
+  allCards?: FlashcardRecord[];
   selectedDeck?: string;
   onSelectDeck?: (path: string) => void;
   onCreateDeck?: (path: string) => void;
@@ -153,6 +165,7 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
   shortcutsPaused = false,
   shortcuts,
   savedDecks = [],
+  allCards,
   selectedDeck = 'all',
   onSelectDeck,
   onCreateDeck,
@@ -161,7 +174,9 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
 }) => {
   // Review state
   const [typeFilter, setTypeFilter] = useState<CardFilterType>('all');
-  const [cardTagFilter, setCardTagFilter] = useState<string>('all');
+  const [selectedTags, setSelectedTags] = useState<Set<string>>(() => new Set());
+  const [tagMatchMode, setTagMatchMode] = useState<TagMatchMode>('any');
+  const [tagFilterOpen, setTagFilterOpen] = useState(false);
   const [deckSearch, setDeckSearch] = useState('');
   const [selectedReviewId, setSelectedReviewId] = useState<string | null>(null);
   const [practiceAhead, setPracticeAhead] = useState(false);
@@ -199,27 +214,33 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
     return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
   }, [flashcards, workspaceTags]);
 
-  const cardTagOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const c of flashcards) {
-      for (const t of c.tags ?? []) {
-        const clean = t.trim();
-        if (!clean) continue;
-        const key = clean.toLowerCase();
-        if (!map.has(key)) map.set(key, clean);
-      }
-    }
-    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
-  }, [flashcards]);
+  const selectedDeckSet = useMemo(
+    () => (selectedDeck && selectedDeck !== 'all' ? new Set([selectedDeck]) : new Set<string>()),
+    [selectedDeck]
+  );
 
-  useEffect(() => {
-    if (
-      cardTagFilter !== 'all' &&
-      !cardTagOptions.some((t) => t.toLowerCase() === cardTagFilter.toLowerCase())
-    ) {
-      setCardTagFilter('all');
+  const sidebarTagData = useMemo(
+    () =>
+      buildScopedTagStats(
+        flashcards,
+        workspaceTags,
+        new Set(),
+        selectedDeckSet,
+        loadCardStatusStore(),
+        true,
+        now
+      ),
+    [flashcards, workspaceTags, selectedDeckSet, now]
+  );
+
+  const activeTagFilterLabel = useMemo(() => {
+    if (selectedTags.size === 0) return 'All Tags';
+    if (selectedTags.size === 1) {
+      const only = Array.from(selectedTags)[0];
+      return only === UNTAGGED_FILTER ? 'Untagged' : `#${only}`;
     }
-  }, [cardTagFilter, cardTagOptions]);
+    return `${selectedTags.size} tags (${tagMatchMode.toUpperCase()})`;
+  }, [selectedTags, tagMatchMode]);
 
   const filteredCards = useMemo(() => {
     const q = deckSearch.trim().toLowerCase();
@@ -232,12 +253,7 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
           return false;
         }
       }
-      if (cardTagFilter !== 'all') {
-        const match = (c.tags ?? []).some(
-          (t) => t.trim().toLowerCase() === cardTagFilter.toLowerCase()
-        );
-        if (!match) return false;
-      }
+      if (!cardMatchesSelectedTags(c, selectedTags, tagMatchMode)) return false;
       if (q) {
         const tagsStr = (c.tags ?? []).join(' ');
         const hay = `${c.front} ${c.back} ${c.sourceQuote} ${tagsStr} ${c.deck ?? ''}`.toLowerCase();
@@ -245,7 +261,7 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
       }
       return true;
     });
-  }, [flashcards, selectedDeck, typeFilter, cardTagFilter, deckSearch]);
+  }, [flashcards, selectedDeck, typeFilter, selectedTags, tagMatchMode, deckSearch]);
 
   const dueCards = useMemo(
     () => filteredCards.filter((c) => c.dueDate <= now),
@@ -613,11 +629,11 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
               type="button"
               data-ui-id="btn-sidebar-study-mode"
               onClick={onOpenStudyMode}
-              title="Study Mode (Mix decks)"
-              aria-label="Open cross-deck Study Mode"
-              className="h-7 w-7 border border-metro-border bg-metro-surface text-metro-accent hover:bg-metro-accent-soft flex items-center justify-center rounded-[2px] shrink-0 cursor-pointer"
+              title="Expand Study to full screen (mix decks, shuffle, page cram)"
+              aria-label="Expand Study to full screen"
+              className="h-7 w-7 border border-metro-border bg-metro-surface text-metro-muted hover:text-metro-accent hover:bg-metro-surface-alt flex items-center justify-center rounded-[2px] shrink-0 cursor-pointer"
             >
-              <GraduationCap className="w-3.5 h-3.5" />
+              <Maximize2 className="w-3.5 h-3.5" />
             </button>
           )}
           <button
@@ -634,49 +650,14 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
         </div>
       </div>
 
-      {/* Review | Create Icon-First Switch */}
+      {/* Unified Study | Create Switch */}
       <div className="px-2.5 py-2 border-b border-metro-border bg-metro-surface space-y-2 shrink-0">
-        <div
-          role="tablist"
-          aria-label="Flashcards mode"
-          className="grid grid-cols-2 border border-metro-border bg-metro-bg rounded-[2px] overflow-hidden"
-        >
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'review'}
-            onClick={() => onChangeTab('review')}
-            title={`Review (${allDueCount} due)`}
-            aria-label={`Review (${allDueCount} due)`}
-            className={`h-7 text-[11px] font-mono font-semibold flex items-center justify-center gap-1.5 cursor-pointer whitespace-nowrap ${
-              activeTab === 'review'
-                ? 'bg-metro-accent text-metro-accent-ink'
-                : 'text-metro-muted hover:text-metro-ink'
-            }`}
-          >
-            <BookOpenCheck className="w-3.5 h-3.5 shrink-0" />
-            <span className="tabular-nums">{allDueCount}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === 'create'}
-            onClick={() => onChangeTab('create')}
-            title={draft.editingCardId ? 'Edit card' : 'Create card'}
-            aria-label={draft.editingCardId ? 'Edit card' : 'Create card'}
-            className={`h-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
-              activeTab === 'create'
-                ? 'bg-metro-accent text-metro-accent-ink'
-                : 'text-metro-muted hover:text-metro-ink'
-            }`}
-          >
-            {draft.editingCardId ? (
-              <Pencil className="w-3.5 h-3.5 shrink-0" />
-            ) : (
-              <Plus className="w-4 h-4 shrink-0" />
-            )}
-          </button>
-        </div>
+        <CardsModeSwitch
+          activeTab={activeTab}
+          dueCount={allDueCount}
+          isEditing={Boolean(draft.editingCardId)}
+          onChangeTab={onChangeTab}
+        />
 
         {deckNotice && (
           <div className="px-2 py-1 border border-metro-accent bg-metro-accent-soft text-[11px] text-metro-ink rounded-[2px]">
@@ -746,45 +727,131 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
             </div>
           )}
 
-          {/* Dynamic Custom Tag Filter Row (only shown when cards have tags) */}
-          {flashcards.length > 0 && cardTagOptions.length > 0 && (
-            <div className="flex items-center gap-1 flex-wrap shrink-0">
+          {/* Collapsible Tag Filter Bar (always shown when flashcards exist) */}
+          {flashcards.length > 0 && (
+            <div className="border border-metro-border bg-metro-surface rounded-[2px] shrink-0 overflow-hidden">
               <button
                 type="button"
-                onClick={() => {
-                  setCardTagFilter('all');
-                  setSelectedReviewId(null);
-                }}
-                aria-pressed={cardTagFilter === 'all'}
-                className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
-                  cardTagFilter === 'all'
-                    ? 'bg-metro-ink text-metro-bg border-metro-ink font-semibold'
-                    : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink'
-                }`}
+                data-ui-id="sidebar-tag-filter-toggle"
+                onClick={() => setTagFilterOpen((v) => !v)}
+                aria-expanded={tagFilterOpen}
+                className="w-full h-7 px-2 flex items-center justify-between gap-2 text-xs hover:bg-metro-surface-alt cursor-pointer"
               >
-                All
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <Tag className="w-3.5 h-3.5 text-metro-accent shrink-0" />
+                  <span className="font-medium text-metro-ink truncate">
+                    {activeTagFilterLabel}
+                  </span>
+                </span>
+                <ChevronRight
+                  className={`w-3.5 h-3.5 text-metro-muted transition-transform shrink-0 ${
+                    tagFilterOpen ? 'rotate-90' : ''
+                  }`}
+                />
               </button>
-              {cardTagOptions.map((tag) => {
-                const active = cardTagFilter.toLowerCase() === tag.toLowerCase();
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    onClick={() => {
-                      setCardTagFilter(active ? 'all' : tag);
-                      setSelectedReviewId(null);
-                    }}
-                    aria-pressed={active}
-                    className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
-                      active
-                        ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
-                        : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink hover:border-metro-accent'
-                    }`}
-                  >
-                    #{tag}
-                  </button>
-                );
-              })}
+
+              {tagFilterOpen && (
+                <div className="border-t border-metro-border bg-metro-bg p-1.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-1.5">
+                    <div className="flex items-center gap-1 flex-wrap">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedTags(new Set());
+                          setSelectedReviewId(null);
+                        }}
+                        aria-pressed={selectedTags.size === 0}
+                        className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
+                          selectedTags.size === 0
+                            ? 'bg-metro-ink text-metro-bg border-metro-ink font-semibold'
+                            : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink'
+                        }`}
+                      >
+                        All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedTags((prev) => toggleTagSelection(prev, UNTAGGED_FILTER));
+                          setSelectedReviewId(null);
+                        }}
+                        aria-pressed={isTagSelected(UNTAGGED_FILTER, selectedTags)}
+                        className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border flex items-center gap-1 cursor-pointer ${
+                          isTagSelected(UNTAGGED_FILTER, selectedTags)
+                            ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
+                            : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink hover:border-metro-accent'
+                        }`}
+                      >
+                        <span>Untagged</span>
+                        <span className="tabular-nums opacity-75">
+                          {sidebarTagData.untagged.total}
+                        </span>
+                      </button>
+                    </div>
+
+                    <div className="inline-flex border border-metro-border rounded-[2px] overflow-hidden bg-metro-surface shrink-0">
+                      {(['any', 'all'] as const).map((mode, idx) => (
+                        <button
+                          key={mode}
+                          type="button"
+                          onClick={() => {
+                            setTagMatchMode(mode);
+                            setSelectedReviewId(null);
+                          }}
+                          aria-pressed={tagMatchMode === mode}
+                          title={
+                            mode === 'any'
+                              ? 'Match ANY selected tag (OR)'
+                              : 'Match ALL selected tags (AND)'
+                          }
+                          className={`h-4 px-1.5 text-[9px] font-mono uppercase cursor-pointer ${
+                            idx > 0 ? 'border-l border-metro-border' : ''
+                          } ${
+                            tagMatchMode === mode
+                              ? 'bg-metro-ink text-metro-bg font-semibold'
+                              : 'text-metro-muted hover:text-metro-ink'
+                          }`}
+                        >
+                          {mode}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  {sidebarTagData.tags.length > 0 ? (
+                    <div className="flex items-center gap-1 flex-wrap pt-1 border-t border-metro-border/60">
+                      {sidebarTagData.tags.map((t) => {
+                        const active = isTagSelected(t.tag, selectedTags);
+                        return (
+                          <button
+                            key={t.key}
+                            type="button"
+                            onClick={() => {
+                              setSelectedTags((prev) => toggleTagSelection(prev, t.tag));
+                              setSelectedReviewId(null);
+                            }}
+                            aria-pressed={active}
+                            className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border flex items-center gap-1 cursor-pointer ${
+                              active
+                                ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
+                                : t.total === 0
+                                ? 'bg-metro-surface/60 text-metro-muted/60 border-metro-border/70 hover:text-metro-ink'
+                                : 'bg-metro-surface text-metro-ink border-metro-border hover:border-metro-accent'
+                            }`}
+                          >
+                            <span>#{t.tag}</span>
+                            <span className="tabular-nums opacity-75">{t.total}</span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <p className="text-[10px] text-metro-muted pt-1 border-t border-metro-border/60">
+                      No tags yet. Add tags on cards to filter here.
+                    </p>
+                  )}
+                </div>
+              )}
             </div>
           )}
 
@@ -1789,9 +1856,10 @@ const LeftSidebarInner: React.FC<LeftSidebarProps> = ({
           <div className="pt-1 space-y-2">
             <DeckInput
               value={draft.deck ?? ''}
-              cards={flashcards}
+              cards={allCards && allCards.length > 0 ? allCards : flashcards}
               savedDecks={savedDecks}
               onChange={(deck) => onChangeDraft({ ...draft, deck })}
+              onCreateDeck={onCreateDeck}
             />
             <TagEditor
               tags={draft.tags ?? []}

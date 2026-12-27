@@ -1,6 +1,7 @@
 import type { FlashcardRecord } from '../db/schema';
 
 export const DECKS_STORAGE_KEY = 'lexicon-decks-v1';
+export const LAST_DECK_STORAGE_KEY = 'lexicon-last-deck-v1';
 export const DEFAULT_DECK_FILTER = '__default__';
 
 export interface DeckTreeNode {
@@ -151,6 +152,56 @@ export function collectAllDeckPaths(
   for (const d of savedDecks) register(d);
   for (const c of cards) register(c.deck);
   return Array.from(canonical.values()).sort((a, b) => a.localeCompare(b));
+}
+
+export function loadLastUsedDeck(): string {
+  try {
+    return normalizeDeckPath(window.localStorage.getItem(LAST_DECK_STORAGE_KEY) ?? '');
+  } catch {
+    return '';
+  }
+}
+
+export function saveLastUsedDeck(path: string): string {
+  const clean = normalizeDeckPath(path);
+  try {
+    if (clean) window.localStorage.setItem(LAST_DECK_STORAGE_KEY, clean);
+    else window.localStorage.removeItem(LAST_DECK_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
+  }
+  return clean;
+}
+
+/**
+ * Returns ranked autocomplete suggestions across all decks/subdecks (prefix matches first,
+ * then substring matches, then leaf-name matches, then alphabetical).
+ */
+export function collectDeckSuggestions(
+  cards: FlashcardRecord[],
+  savedDecks: string[],
+  query: string
+): string[] {
+  const all = collectAllDeckPaths(cards, savedDecks);
+  const cleanQuery = query.trim().toLowerCase();
+  if (!cleanQuery) return all;
+
+  const scored: Array<{ path: string; score: number }> = [];
+  for (const path of all) {
+    const pLower = path.toLowerCase();
+    const leafLower = getDeckLeafName(path).toLowerCase();
+    if (pLower === cleanQuery) {
+      scored.push({ path, score: 0 });
+    } else if (pLower.startsWith(cleanQuery)) {
+      scored.push({ path, score: 1 });
+    } else if (leafLower.startsWith(cleanQuery)) {
+      scored.push({ path, score: 2 });
+    } else if (pLower.includes(cleanQuery)) {
+      scored.push({ path, score: 3 });
+    }
+  }
+  scored.sort((a, b) => a.score - b.score || a.path.localeCompare(b.path));
+  return scored.map((s) => s.path);
 }
 
 /**

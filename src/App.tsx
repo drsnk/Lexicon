@@ -82,10 +82,12 @@ import { isEditableTarget, matchesShortcut } from './utils/shortcuts';
 import {
   addSavedDeck,
   DEFAULT_DECK_FILTER,
+  loadLastUsedDeck,
   loadSavedDecks,
   normalizeDeckPath,
   removeSavedDeck,
   renameSavedDeck,
+  saveLastUsedDeck,
 } from './utils/deckUtils';
 import { invalidateDocumentSearchCache } from './utils/documentSearch';
 import { getAIProvider, getAllAvailableLocalModels, type WebLLMProgress } from './ai/AIProvider';
@@ -271,8 +273,12 @@ export default function App() {
 
   const [flashcards, setFlashcards] = useState<FlashcardRecord[]>([]);
   const [savedDecks, setSavedDecks] = useState<string[]>(() => loadSavedDecks());
+  const [lastUsedDeck, setLastUsedDeck] = useState<string>(() => loadLastUsedDeck());
   const [selectedDeck, setSelectedDeck] = useState<string>('all');
-  const [cardDraft, setCardDraft] = useState<FlashcardDraft>(() => createEmptyDraft(1, 'qa'));
+  const [cardDraft, setCardDraft] = useState<FlashcardDraft>(() => ({
+    ...createEmptyDraft(1, 'qa'),
+    deck: loadLastUsedDeck(),
+  }));
   const [savedCardToast, setSavedCardToast] = useState<{
     cardId: string;
     batchIds?: string[];
@@ -550,6 +556,11 @@ export default function App() {
         if (!active) return;
 
         setDocuments(docs);
+        getAllFlashcards()
+          .then((all) => {
+            if (active) setAllDeckCards(all);
+          })
+          .catch(() => {});
         for (const d of docs) {
           docLastPagesRef.current.set(d.id, d.lastPage || 1);
         }
@@ -1382,9 +1393,12 @@ export default function App() {
           createdAt: now,
         };
         await saveFlashcard(card);
-        if (deck) setSavedDecks(addSavedDeck(deck));
+        if (deck) {
+          setSavedDecks(addSavedDeck(deck));
+          setLastUsedDeck(saveLastUsedDeck(deck));
+        }
         appendCardToState(card);
-        setCardDraft(createEmptyDraft(page, 'qa'));
+        setCardDraft({ ...createEmptyDraft(page, 'qa'), deck: deck ?? lastUsedDeck });
         showSavedToast(card.id, 'Card', getStudyPageInfo(activeDoc, page).label);
         return;
       }
@@ -1439,9 +1453,12 @@ export default function App() {
           createdAt: now,
         };
         await saveFlashcard(card);
-        if (deck) setSavedDecks(addSavedDeck(deck));
+        if (deck) {
+          setSavedDecks(addSavedDeck(deck));
+          setLastUsedDeck(saveLastUsedDeck(deck));
+        }
         appendCardToState(card);
-        setCardDraft(createEmptyDraft(page, 'qa'));
+        setCardDraft({ ...createEmptyDraft(page, 'qa'), deck: deck ?? lastUsedDeck });
         showSavedToast(card.id, 'Card', getStudyPageInfo(activeDoc, targetPage).label);
         return;
       }
@@ -1713,6 +1730,9 @@ export default function App() {
       const cleanDeck = normalizeDeckPath(draft.deck);
       if (cleanDeck) {
         setSavedDecks(addSavedDeck(cleanDeck));
+        setLastUsedDeck(saveLastUsedDeck(cleanDeck));
+      } else if (!existing) {
+        setLastUsedDeck(saveLastUsedDeck(''));
       }
 
       let front = draft.front.trim();
@@ -1750,7 +1770,7 @@ export default function App() {
         setAllDeckCards((prev) =>
           prev.length > 0 ? [...created, ...prev].sort((a, b) => a.dueDate - b.dueDate) : prev
         );
-        setCardDraft(createEmptyDraft(currentPage, resolvedType));
+        setCardDraft({ ...createEmptyDraft(currentPage, resolvedType), deck: cleanDeck });
         showSavedToast(
           created[0].id,
           created.length > 1 ? `${created.length} occlusion cards` : 'Occlusion card',
@@ -1828,7 +1848,10 @@ export default function App() {
         const filtered = prev.filter((c) => c.id !== card.id);
         return [card, ...filtered].sort((a, b) => a.dueDate - b.dueDate);
       });
-      setCardDraft(createEmptyDraft(currentPage, resolvedType));
+      setCardDraft({
+        ...createEmptyDraft(currentPage, resolvedType),
+        deck: existing ? lastUsedDeck : cleanDeck,
+      });
       if (existing) {
         setFlashcardTab('review');
       }
@@ -2721,7 +2744,6 @@ export default function App() {
         }}
         onToggleLeftPane={() => setLeftPaneOpen((v) => !v)}
         onToggleRightPane={() => setRightPaneOpen((v) => !v)}
-        onOpenStudyMode={handleOpenStudyMode}
         searchOpen={searchOpen}
         onToggleSearch={() => setSearchOpen((v) => !v)}
         onSelectDocTab={(docId) => {
@@ -2810,7 +2832,12 @@ export default function App() {
                 draft={cardDraft}
                 onChangeTab={setFlashcardTab}
                 onChangeDraft={setCardDraft}
-                onResetDraft={(type) => setCardDraft(createEmptyDraft(currentPage, type ?? 'qa'))}
+                onResetDraft={(type) =>
+                  setCardDraft({
+                    ...createEmptyDraft(currentPage, type ?? 'qa'),
+                    deck: activeDeckPath ?? lastUsedDeck,
+                  })
+                }
                 onSaveDraft={handleSaveDraft}
                 onStartEditCard={handleStartEditCard}
                 onRequestPdfSnip={handleRequestPdfSnip}
@@ -2825,6 +2852,7 @@ export default function App() {
                 workspaceTags={workspaceTags}
                 shortcuts={settings.shortcuts}
                 savedDecks={savedDecks}
+                allCards={allDeckCards}
                 selectedDeck={selectedDeck}
                 onSelectDeck={setSelectedDeck}
                 onCreateDeck={handleCreateDeck}

@@ -1,5 +1,7 @@
 import React, { createContext, useContext, useMemo, useState } from 'react';
 
+import type { EraserTarget } from '../../features/ink/eraserHitTest';
+
 export type SharedDragToolMode = 'none' | 'ocr' | 'snip-card';
 export type SharedInkTool = 'pen' | 'highlighter' | 'eraser';
 export type SharedSnipMode = 'image' | 'occlusion' | 'excerpt';
@@ -9,6 +11,8 @@ export interface SharedReaderToolsValue {
   setWritingMode: React.Dispatch<React.SetStateAction<boolean>>;
   inkTool: SharedInkTool;
   setInkTool: React.Dispatch<React.SetStateAction<SharedInkTool>>;
+  eraserTarget: EraserTarget;
+  setEraserTarget: React.Dispatch<React.SetStateAction<EraserTarget>>;
   dragMode: SharedDragToolMode;
   setDragMode: React.Dispatch<React.SetStateAction<SharedDragToolMode>>;
   preferredSnipMode: SharedSnipMode;
@@ -33,6 +37,7 @@ export const SharedReaderToolsProvider: React.FC<SharedReaderToolsProviderProps>
 }) => {
   const [writingMode, setWritingMode] = useState(false);
   const [inkTool, setInkTool] = useState<SharedInkTool>('pen');
+  const [eraserTarget, setEraserTarget] = useState<EraserTarget>('all');
   const [dragMode, setDragMode] = useState<SharedDragToolMode>('none');
   const [preferredSnipMode, setPreferredSnipMode] = useState<SharedSnipMode>('image');
   const [userChoseSelect, setUserChoseSelect] = useState(false);
@@ -44,6 +49,8 @@ export const SharedReaderToolsProvider: React.FC<SharedReaderToolsProviderProps>
       setWritingMode,
       inkTool,
       setInkTool,
+      eraserTarget,
+      setEraserTarget,
       dragMode,
       setDragMode,
       preferredSnipMode,
@@ -57,6 +64,7 @@ export const SharedReaderToolsProvider: React.FC<SharedReaderToolsProviderProps>
     [
       writingMode,
       inkTool,
+      eraserTarget,
       dragMode,
       preferredSnipMode,
       userChoseSelect,

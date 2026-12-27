@@ -56,6 +56,11 @@ import {
 } from 'lucide-react';
 import { getPageRotation } from '../features/reader/pageRotation';
 import { trySnapStrokeToShape } from '../features/ink/shapeSnap';
+import {
+  findEraseTargetAt,
+  isHardwareStylusEraser,
+  type EraserTarget,
+} from '../features/ink/eraserHitTest';
 import { getMarginNotesForDoc } from '../features/reader/marginNotes';
 import { CaptureDial } from './CaptureDial';
 import { MedicalLookupPopover } from './MedicalLookupPopover';
@@ -100,7 +105,6 @@ import {
   buildWordRangeAtCaret,
   compareTextCarets,
   detectAutoCropMargins,
-  hitTestStroke,
   mergeSameLineHighlightRects,
   rectsOverlap,
   resolveDirectTextCaret,
@@ -351,6 +355,7 @@ interface PdfPageCanvasProps {
   writingMode: boolean;
   stylusAutoAnnotate: boolean;
   inkTool: InkTool;
+  eraserTarget: EraserTarget;
   writingConfig: WritingConfig;
   highlights: HighlightRecord[];
   zonePins: FocusPinRecord[];
@@ -402,6 +407,7 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
     writingMode,
     stylusAutoAnnotate,
     inkTool,
+    eraserTarget,
     writingConfig,
     highlights,
     zonePins,
@@ -453,7 +459,30 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
     const textRunsRef = useRef<TextRunMetric[]>([]);
     const medianTextHeightRef = useRef<number>(0.016);
     const activePointerIdRef = useRef<number | null>(null);
+    const erasedDuringDragRef = useRef<Set<string>>(new Set());
+    const hardwareErasingRef = useRef<boolean>(false);
     const activeTouchCountRef = useRef<Set<number>>(new Set());
+
+    const eraseAtPoint = (x: number, y: number) => {
+      const hit = findEraseTargetAt({
+        x,
+        y,
+        strokes,
+        highlights,
+        pins: zonePins,
+        target: eraserTarget,
+        skipKeys: erasedDuringDragRef.current,
+      });
+      if (!hit) return;
+      erasedDuringDragRef.current.add(`${hit.kind}:${hit.id}`);
+      if (hit.kind === 'stroke') {
+        onDeleteInkStroke(hit.id);
+      } else if (hit.kind === 'highlight') {
+        onDeleteHighlight?.(hit.id);
+      } else if (hit.kind === 'pin') {
+        onRemoveFocusPin?.(hit.id);
+      }
+    };
     const smartDragRef = useRef<{
       pointerId: number;
       pointerType: string;
@@ -822,6 +851,9 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
     // Stylus Auto-Detect & Palm-Rejected Ink pointer handlers
     // Fingers ALWAYS scroll smoothly whenever stylus is used or palm rejection is active.
     const isRejectedByPalmOrStylusFilter = (e: React.PointerEvent): boolean => {
+      if (isHardwareStylusEraser(e)) {
+        return false; // Always allow stylus tail/barrel eraser button to erase marks
+      }
       if (e.pointerType === 'pen') {
         // Respect Default Stylus Behavior & explicit Selection/Capture choices
         return !(writingMode || stylusAutoAnnotate);
@@ -949,6 +981,7 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       }
 
       const isPen = e.pointerType === 'pen';
+      const isHwEraser = isHardwareStylusEraser(e);
       if (isPen) {
         // Seamlessly activate ink controls & sync dial without losing the first stroke
         onStylusInputEvent('pen', e.pressure || 0.5);
@@ -966,6 +999,8 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       const pressure = isPen && e.pressure > 0 ? e.pressure : 0.55;
 
       activePointerIdRef.current = e.pointerId;
+      hardwareErasingRef.current = isHwEraser;
+      erasedDuringDragRef.current.clear();
       try {
         (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
       } catch {
@@ -975,7 +1010,7 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       // Stylus hold-and-drag in Annotate mode:
       // Writing starts immediately on movement, while holding still (~300ms) switches this
       // gesture into Selection mode (empty space -> box select, text -> text select).
-      if (isPen && inkTool !== 'eraser') {
+      if (isPen && inkTool !== 'eraser' && !isHwEraser) {
         clearStylusHoldTimer();
         const pid = e.pointerId;
         const cx = e.clientX;
@@ -1022,9 +1057,8 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
         };
       }
 
-      if (inkTool === 'eraser') {
-        const hit = strokes.find((s) => hitTestStroke(s, x, y));
-        if (hit) onDeleteInkStroke(hit.id);
+      if (inkTool === 'eraser' || isHwEraser) {
+        eraseAtPoint(x, y);
         return;
       }
 
@@ -1142,9 +1176,8 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       const rawY = Math.max(0, Math.min(1, (e.clientY - box.top) / box.height));
       const pressure = e.pointerType === 'pen' && e.pressure > 0 ? e.pressure : 0.55;
 
-      if (inkTool === 'eraser') {
-        const hit = strokes.find((s) => hitTestStroke(s, x, rawY));
-        if (hit) onDeleteInkStroke(hit.id);
+      if (inkTool === 'eraser' || hardwareErasingRef.current) {
+        eraseAtPoint(x, rawY);
         return;
       }
 
@@ -1230,8 +1263,11 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
       }
       if (activePointerIdRef.current !== e.pointerId) return;
       activePointerIdRef.current = null;
+      const wasHwErasing = hardwareErasingRef.current;
+      hardwareErasingRef.current = false;
+      erasedDuringDragRef.current.clear();
 
-      if (inkTool !== 'eraser' && livePointsRef.current.length > 0) {
+      if (inkTool !== 'eraser' && !wasHwErasing && livePointsRef.current.length > 0) {
         const rawPts = livePointsRef.current;
         const pts =
           e.shiftKey && inkTool === 'pen' && rawPts.length >= 6
@@ -1523,6 +1559,21 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
                             >
                               <Plus className="w-2.5 h-2.5" />
                             </button>
+                            {onDeleteHighlight && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onDeleteHighlight(hl.id);
+                                  setOpenNoteId(null);
+                                  setOpenInlineTagId(null);
+                                }}
+                                title="Erase highlight"
+                                aria-label="Erase highlight"
+                                className="w-3.5 h-3.5 flex items-center justify-center text-metro-muted hover:text-metro-danger cursor-pointer"
+                              >
+                                <X className="w-2.5 h-2.5" />
+                              </button>
+                            )}
                           </div>
                         )}
                       </div>
@@ -1734,6 +1785,20 @@ const PdfPageTile: React.FC<PdfPageCanvasProps> = React.memo(
                         >
                           <Plus className="w-2.5 h-2.5" />
                         </button>
+                        {onRemoveFocusPin && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onRemoveFocusPin(pin.id);
+                              setOpenInlineTagId(null);
+                            }}
+                            title="Remove saved selection"
+                            aria-label="Remove saved selection"
+                            className="w-3.5 h-3.5 flex items-center justify-center text-metro-muted hover:text-metro-danger cursor-pointer"
+                          >
+                            <X className="w-2.5 h-2.5" />
+                          </button>
+                        )}
                       </div>
 
                       {isEditing && (
@@ -2143,6 +2208,9 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
   const [localInkTool, setLocalInkTool] = useState<InkTool>('pen');
   const inkTool = sharedTools ? sharedTools.inkTool : localInkTool;
   const setInkTool = sharedTools ? sharedTools.setInkTool : setLocalInkTool;
+  const [localEraserTarget, setLocalEraserTarget] = useState<EraserTarget>('all');
+  const eraserTarget = sharedTools ? sharedTools.eraserTarget : localEraserTarget;
+  const setEraserTarget = sharedTools ? sharedTools.setEraserTarget : setLocalEraserTarget;
   const [isAdjustingPenSize, setIsAdjustingPenSize] = useState(false);
 
   useEffect(() => {
@@ -3801,7 +3869,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                   tabIndex={writingMode ? 0 : -1}
                   onClick={() => setInkTool('eraser')}
                   aria-pressed={inkTool === 'eraser'}
-                  title="Eraser"
+                  title="Eraser — tap or drag over ink strokes, highlights, or selected sections"
                   aria-label="Eraser Tool"
                   className={`h-full w-7 flex items-center justify-center border-l border-metro-border cursor-pointer ${
                     inkTool === 'eraser'
@@ -3811,6 +3879,38 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                 >
                   <Eraser className="w-3.5 h-3.5" />
                 </button>
+
+                {/* Eraser Target Filter (All / Ink / Marks) */}
+                {inkTool === 'eraser' && (
+                  <div
+                    data-ui-id="eraser-target-filter"
+                    className="h-full px-1 flex items-center gap-0.5 border-l border-metro-border"
+                  >
+                    {(
+                      [
+                        ['all', 'All', 'Erase ink, highlights & saved sections'],
+                        ['ink', 'Ink', 'Erase handwritten ink strokes only'],
+                        ['marks', 'Marks', 'Erase highlights & saved sections only'],
+                      ] as Array<[EraserTarget, string, string]>
+                    ).map(([id, label, tip]) => (
+                      <button
+                        key={id}
+                        type="button"
+                        tabIndex={writingMode ? 0 : -1}
+                        onClick={() => setEraserTarget(id)}
+                        aria-pressed={eraserTarget === id}
+                        title={tip}
+                        className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] cursor-pointer ${
+                          eraserTarget === id
+                            ? 'bg-metro-accent text-metro-accent-ink font-semibold'
+                            : 'text-metro-muted hover:text-metro-ink hover:bg-metro-surface-alt'
+                        }`}
+                      >
+                        {label}
+                      </button>
+                    ))}
+                  </div>
+                )}
 
                 {/* Color Dots */}
                 {inkTool !== 'eraser' && (
@@ -5468,6 +5568,7 @@ export const CenterCanvas: React.FC<CenterCanvasProps> = ({
                       writingMode={writingMode}
                       stylusAutoAnnotate={stylusAutoAnnotate}
                       inkTool={inkTool}
+                      eraserTarget={eraserTarget}
                       writingConfig={writingConfig}
                       highlights={highlightsByPage.get(metric.page) ?? EMPTY_HIGHLIGHTS}
                       zonePins={zonePinsByPage.get(metric.page) ?? EMPTY_PINS}

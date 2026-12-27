@@ -3,8 +3,6 @@ import {
   GraduationCap,
   X,
   Shuffle,
-  SlidersHorizontal,
-  LayoutGrid,
   FlipHorizontal2,
   TextCursorInput,
   Image as ImageIcon,
@@ -20,19 +18,28 @@ import {
   FileText,
   Scissors,
   Focus,
-  CheckCheck,
-  Clock,
-  Sparkles,
-  BookOpen,
   PauseCircle,
+  Folder,
 } from 'lucide-react';
 import {
   buryCardForToday,
-  filterCardsByPageRange,
-  isCardHiddenFromStudy,
   loadCardStatusStore,
   toggleSuspendCard,
 } from '../features/study/cardStatus';
+import {
+  buildActiveFilterSummary,
+  buildScopedDeckTree,
+  buildScopedTagStats,
+  countActiveStudyFilters,
+  createInitialStudyFilterState,
+  filterStudyCards,
+  toggleDeckSelection,
+  toggleTagSelection,
+  type StudyCardTypeFilter,
+  type StudyDocStat,
+  type StudyFilterState,
+} from '../features/study/studyFilters';
+import { StudyFilterBar, type StudyFilterMenu } from '../features/study/StudyFilterPanel';
 import { TermLookupText } from '../features/study/TermLookupText';
 import { MedicalLookupPopover } from './MedicalLookupPopover';
 import type { MedicalLookupResult } from '../utils/medicalLookup';
@@ -47,17 +54,10 @@ import {
   type SrsRating,
 } from '../db/schema';
 import { getCardTargetIndices } from '../utils/flashcardUtils';
-import {
-  cardMatchesDeckFilter,
-  collectAllDeckPaths,
-  DEFAULT_DECK_FILTER,
-} from '../utils/deckUtils';
+import { normalizeDeckPath } from '../utils/deckUtils';
 import { formatShortcutBinding, matchesShortcut } from '../utils/shortcuts';
 import { ClozeText, OcclusionImage } from './OcclusionImage';
 import { TagEditor } from './TagEditor';
-
-type CardTypeFilter = 'all' | 'qa' | 'cloze' | 'image-occlusion';
-type StudyScope = 'due' | 'new' | 'all';
 
 interface StudyModeModalProps {
   open: boolean;
@@ -112,16 +112,12 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
   shortcuts,
 }) => {
   const sc = shortcuts ?? DEFAULT_SHORTCUTS;
-  const [selectedDocIds, setSelectedDocIds] = useState<Set<string>>(() => new Set());
-  const [selectedTypes, setSelectedTypes] = useState<Set<CardTypeFilter>>(
-    () => new Set(['all'])
+  const [filters, setFilters] = useState<StudyFilterState>(() =>
+    createInitialStudyFilterState()
   );
-  const [subDeckFilter, setSubDeckFilter] = useState<string>('all');
-  const [tagFilter, setTagFilter] = useState<string>('all');
-  const [scope, setScope] = useState<StudyScope>('all');
   const [shuffled, setShuffled] = useState(true);
   const [shuffleNonce, setShuffleNonce] = useState(0);
-  const [filtersOpen, setFiltersOpen] = useState(true);
+  const [openFilterMenu, setOpenFilterMenu] = useState<StudyFilterMenu | null>(null);
 
   // Session progress state
   const [sessionQueueIds, setSessionQueueIds] = useState<string[]>([]);
@@ -138,8 +134,6 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
   const [revealedMasks, setRevealedMasks] = useState<Set<number>>(new Set());
   const [revealedClozes, setRevealedClozes] = useState<Set<number>>(new Set());
   const [peekOtherMasks, setPeekOtherMasks] = useState(false);
-  const [pageFrom, setPageFrom] = useState('');
-  const [pageTo, setPageTo] = useState('');
   const [cardStatusStore, setCardStatusStore] = useState(() => loadCardStatusStore());
   const [studyLookup, setStudyLookup] = useState<{ res: MedicalLookupResult; word: string } | null>(
     null
@@ -151,17 +145,17 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
     return m;
   }, [documents]);
 
-  // Only show decks that exist in documents or have cards
-  const deckStats = useMemo(() => {
+  // Only show PDF sources that have at least one card
+  const docStats = useMemo<StudyDocStat[]>(() => {
     const now = Date.now();
-    const map = new Map<string, { id: string; title: string; total: number; due: number; fresh: number }>();
+    const map = new Map<string, StudyDocStat>();
     for (const doc of documents) {
       map.set(doc.id, { id: doc.id, title: doc.title, total: 0, due: 0, fresh: 0 });
     }
     for (const c of cards) {
       let entry = map.get(c.docId);
       if (!entry) {
-        entry = { id: c.docId, title: 'Deck', total: 0, due: 0, fresh: 0 };
+        entry = { id: c.docId, title: 'Source', total: 0, due: 0, fresh: 0 };
         map.set(c.docId, entry);
       }
       entry.total += 1;
@@ -173,17 +167,24 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
       .sort((a, b) => b.due - a.due || b.total - a.total);
   }, [documents, cards]);
 
-  // Initialize selected decks to all decks with cards when opened
+  // Refresh buried/suspended store & ensure selected sources remain valid on open
   useEffect(() => {
     if (!open) return;
-    setSelectedDocIds((prev) => {
-      if (prev.size > 0) {
-        const valid = new Set(Array.from(prev).filter((id) => deckStats.some((d) => d.id === id)));
-        if (valid.size > 0) return valid;
+    setCardStatusStore(loadCardStatusStore());
+    setFilters((prev) => {
+      const validIds = Array.from(prev.selectedDocIds).filter((id) =>
+        docStats.some((d) => d.id === id)
+      );
+      if (validIds.length > 0 && validIds.length === prev.selectedDocIds.size) {
+        return prev;
       }
-      return new Set(deckStats.map((d) => d.id));
+      return {
+        ...prev,
+        selectedDocIds:
+          validIds.length > 0 ? new Set(validIds) : new Set(docStats.map((d) => d.id)),
+      };
     });
-  }, [open, deckStats]);
+  }, [open, docStats]);
 
   const cardMap = useMemo(() => {
     const m = new Map<string, FlashcardRecord>();
@@ -206,70 +207,68 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
     return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
   }, [cards, workspaceTags]);
 
-  const cardTagOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const c of cards) {
-      for (const t of c.tags ?? []) {
-        const clean = t.trim();
-        if (!clean) continue;
-        const key = clean.toLowerCase();
-        if (!map.has(key)) map.set(key, clean);
-      }
-    }
-    return Array.from(map.values()).sort((a, b) => a.localeCompare(b));
-  }, [cards]);
-
-  useEffect(() => {
-    if (
-      tagFilter !== 'all' &&
-      !cardTagOptions.some((t) => t.toLowerCase() === tagFilter.toLowerCase())
-    ) {
-      setTagFilter('all');
-    }
-  }, [tagFilter, cardTagOptions]);
-
-  const subDeckOptions = useMemo(
-    () => collectAllDeckPaths(cards, savedDecks),
-    [cards, savedDecks]
+  const deckTreeData = useMemo(
+    () =>
+      buildScopedDeckTree(
+        cards,
+        savedDecks,
+        filters.selectedDocIds,
+        cardStatusStore,
+        filters.includeHidden
+      ),
+    [cards, savedDecks, filters.selectedDocIds, cardStatusStore, filters.includeHidden]
   );
 
-  const matchingCards = useMemo(() => {
-    const now = Date.now();
-    const base = cards.filter((c) => {
-      if (isCardHiddenFromStudy(c.id, cardStatusStore)) return false;
-      if (selectedDocIds.size === 0 || !selectedDocIds.has(c.docId)) return false;
-      if (!cardMatchesDeckFilter(c, subDeckFilter)) return false;
-      if (!selectedTypes.has('all')) {
-        const normalizedType: CardTypeFilter =
-          c.type === 'table' || c.type === 'image' ? 'qa' : c.type;
-        if (!selectedTypes.has(normalizedType)) return false;
-      }
-      if (tagFilter !== 'all') {
-        const hasTag = (c.tags ?? []).some(
-          (t) => t.trim().toLowerCase() === tagFilter.toLowerCase()
-        );
-        if (!hasTag) return false;
-      }
-      if (scope === 'due' && c.dueDate > now) return false;
-      if (scope === 'new' && c.repetitions > 0) return false;
-      return true;
-    });
-    const minP = parseInt(pageFrom, 10);
-    const maxP = parseInt(pageTo, 10);
-    return filterCardsByPageRange(
-      base,
-      Number.isFinite(minP) && minP > 0 ? minP : null,
-      Number.isFinite(maxP) && maxP > 0 ? maxP : null
-    );
+  const tagStatsData = useMemo(
+    () =>
+      buildScopedTagStats(
+        cards,
+        workspaceTags,
+        filters.selectedDocIds,
+        filters.selectedDecks,
+        cardStatusStore,
+        filters.includeHidden
+      ),
+    [
+      cards,
+      workspaceTags,
+      filters.selectedDocIds,
+      filters.selectedDecks,
+      cardStatusStore,
+      filters.includeHidden,
+    ]
+  );
+
+  const { matched: matchingCards, hiddenCount } = useMemo(
+    () => filterStudyCards(cards, filters, cardStatusStore),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cards, cardStatusStore, selectedDocIds, subDeckFilter, selectedTypes, tagFilter, scope, pageFrom, pageTo, shuffleNonce]);
+    [cards, filters, cardStatusStore, shuffleNonce]
+  );
+
+  const activeFilterCount = useMemo(
+    () => countActiveStudyFilters(filters, docStats.length),
+    [filters, docStats.length]
+  );
+
+  const activeFilterSummary = useMemo(
+    () => buildActiveFilterSummary(filters, docStats.length),
+    [filters, docStats.length]
+  );
 
   // Rebuild session queue whenever filters or shuffleNonce change
   const filterSignature = useMemo(() => {
-    const docsKey = Array.from(selectedDocIds).sort().join(',');
-    const typesKey = Array.from(selectedTypes).sort().join(',');
-    return `${docsKey}|${subDeckFilter.toLowerCase()}|${typesKey}|${tagFilter.toLowerCase()}|${scope}|${pageFrom}|${pageTo}|${shuffled ? 1 : 0}|${shuffleNonce}`;
-  }, [selectedDocIds, subDeckFilter, selectedTypes, tagFilter, scope, pageFrom, pageTo, shuffled, shuffleNonce]);
+    const docsKey = Array.from(filters.selectedDocIds).sort().join(',');
+    const decksKey = Array.from(filters.selectedDecks)
+      .map((d) => d.toLowerCase())
+      .sort()
+      .join(',');
+    const tagsKey = Array.from(filters.selectedTags)
+      .map((t) => t.toLowerCase())
+      .sort()
+      .join(',');
+    const typesKey = Array.from(filters.selectedTypes).sort().join(',');
+    return `${docsKey}|${decksKey}|${tagsKey}|${filters.tagMatchMode}|${typesKey}|${filters.scope}|${filters.pageFrom}|${filters.pageTo}|${filters.includeHidden ? 1 : 0}|${shuffled ? 1 : 0}|${shuffleNonce}`;
+  }, [filters, shuffled, shuffleNonce]);
 
   useEffect(() => {
     if (!open) return;
@@ -340,7 +339,8 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
       }
       if (e.key === 'Escape') {
         e.preventDefault();
-        onClose();
+        if (openFilterMenu) setOpenFilterMenu(null);
+        else onClose();
         return;
       }
       if (!activeCard) return;
@@ -361,26 +361,43 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [open, activeCard, cardRevealed, handleRate, onClose, sc]);
+  }, [open, openFilterMenu, activeCard, cardRevealed, handleRate, onClose, sc]);
 
-  const toggleDeck = (docId: string) => {
-    setSelectedDocIds((prev) => {
-      const next = new Set(prev);
+  const toggleDoc = (docId: string) => {
+    setFilters((prev) => {
+      const next = new Set(prev.selectedDocIds);
       if (next.has(docId)) next.delete(docId);
       else next.add(docId);
-      return next;
+      return { ...prev, selectedDocIds: next };
     });
   };
 
-  const toggleType = (type: CardTypeFilter) => {
-    setSelectedTypes((prev) => {
-      if (type === 'all') return new Set(['all']);
-      const next = new Set(prev);
+  const toggleAllDocs = () => {
+    setFilters((prev) => ({
+      ...prev,
+      selectedDocIds:
+        prev.selectedDocIds.size === docStats.length
+          ? new Set()
+          : new Set(docStats.map((d) => d.id)),
+    }));
+  };
+
+  const toggleType = (type: StudyCardTypeFilter) => {
+    setFilters((prev) => {
+      if (type === 'all') return { ...prev, selectedTypes: new Set(['all']) };
+      const next = new Set(prev.selectedTypes);
       next.delete('all');
       if (next.has(type)) next.delete(type);
       else next.add(type);
-      if (next.size === 0) return new Set(['all']);
-      return next;
+      if (next.size === 0) return { ...prev, selectedTypes: new Set(['all']) };
+      return { ...prev, selectedTypes: next };
+    });
+  };
+
+  const resetAllFilters = () => {
+    setFilters({
+      ...createInitialStudyFilterState(),
+      selectedDocIds: new Set(docStats.map((d) => d.id)),
     });
   };
 
@@ -406,19 +423,66 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
       aria-modal="true"
       aria-label="Study Mode"
     >
-      {/* Top Instrument Bar */}
-      <div className="h-11 px-3 bg-metro-surface border-b border-metro-border flex items-center justify-between gap-2 shrink-0 select-none">
-        <div className="flex items-center gap-2 min-w-0">
+      {/* Compact Top Instrument Bar with floating filter popovers */}
+      <div className="min-h-11 px-3 py-1.5 bg-metro-surface border-b border-metro-border flex flex-wrap md:flex-nowrap items-center justify-between gap-2 shrink-0 select-none relative z-30">
+        <div className="flex items-center gap-2 shrink-0">
           <GraduationCap className="w-4 h-4 text-metro-accent shrink-0" />
           <span className="text-xs font-mono font-semibold tabular-nums text-metro-ink">
             {Math.min(cursor, activeQueueIds.length)} / {activeQueueIds.length}
           </span>
-          <span className="text-[11px] font-mono tabular-nums text-metro-muted hidden sm:inline">
-            {selectedDocIds.size}/{deckStats.length}
-          </span>
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        {/* Single-line filter triggers (popovers float above the card, zero layout push) */}
+        <div className="order-3 md:order-2 w-full md:w-auto flex items-center md:justify-center overflow-x-auto md:overflow-visible">
+          <StudyFilterBar
+            filters={filters}
+            activeDocId={activeDocId}
+            docStats={docStats}
+            deckTree={deckTreeData.tree}
+            generalDeckStats={deckTreeData.general}
+            allDeckStats={deckTreeData.all}
+            tagStats={tagStatsData.tags}
+            untaggedStats={tagStatsData.untagged}
+            matchedCount={matchingCards.length}
+            hiddenCount={hiddenCount}
+            activeFilterCount={activeFilterCount}
+            openMenu={openFilterMenu}
+            onChangeOpenMenu={setOpenFilterMenu}
+            onToggleDoc={toggleDoc}
+            onToggleAllDocs={toggleAllDocs}
+            onToggleDeck={(path) =>
+              setFilters((prev) => ({
+                ...prev,
+                selectedDecks: toggleDeckSelection(prev.selectedDecks, path),
+              }))
+            }
+            onClearDecks={() =>
+              setFilters((prev) => ({ ...prev, selectedDecks: new Set() }))
+            }
+            onToggleTag={(tag) =>
+              setFilters((prev) => ({
+                ...prev,
+                selectedTags: toggleTagSelection(prev.selectedTags, tag),
+              }))
+            }
+            onClearTags={() =>
+              setFilters((prev) => ({ ...prev, selectedTags: new Set() }))
+            }
+            onChangeTagMatchMode={(mode) =>
+              setFilters((prev) => ({ ...prev, tagMatchMode: mode }))
+            }
+            onToggleType={toggleType}
+            onChangeScope={(scope) => setFilters((prev) => ({ ...prev, scope }))}
+            onChangePageFrom={(pageFrom) => setFilters((prev) => ({ ...prev, pageFrom }))}
+            onChangePageTo={(pageTo) => setFilters((prev) => ({ ...prev, pageTo }))}
+            onToggleIncludeHidden={() =>
+              setFilters((prev) => ({ ...prev, includeHidden: !prev.includeHidden }))
+            }
+            onResetAll={resetAllFilters}
+          />
+        </div>
+
+        <div className="order-2 md:order-3 flex items-center gap-1 shrink-0">
           <button
             type="button"
             onClick={() => {
@@ -444,20 +508,6 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
           >
             <RotateCcw className="w-3.5 h-3.5" />
           </button>
-          <button
-            type="button"
-            onClick={() => setFiltersOpen((v) => !v)}
-            title={filtersOpen ? 'Hide filters' : 'Filter decks & cards'}
-            aria-label={filtersOpen ? 'Hide filters' : 'Show filters'}
-            aria-pressed={filtersOpen}
-            className={`h-7 w-7 border rounded-[2px] flex items-center justify-center cursor-pointer ${
-              filtersOpen
-                ? 'border-metro-accent bg-metro-accent text-metro-accent-ink'
-                : 'border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink'
-            }`}
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-          </button>
           <span className="h-4 w-px bg-metro-border mx-0.5" aria-hidden="true" />
           <button
             type="button"
@@ -479,284 +529,45 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
         />
       </div>
 
-      {/* Collapsible Filter Strip */}
-      {filtersOpen && (
-        <div
-          data-ui-id="study-filters"
-          className="px-3 py-2.5 bg-metro-surface border-b border-metro-border space-y-2 shrink-0"
-        >
-          {/* Row 1: Decks Multi-Select */}
-          <div className="flex items-center gap-1.5 flex-wrap">
-            <BookOpen className="w-3.5 h-3.5 text-metro-muted shrink-0 mr-0.5" />
-            <button
-              type="button"
-              onClick={() => {
-                if (selectedDocIds.size === deckStats.length) {
-                  setSelectedDocIds(new Set());
-                } else {
-                  setSelectedDocIds(new Set(deckStats.map((d) => d.id)));
-                }
-              }}
-              title={
-                selectedDocIds.size === deckStats.length
-                  ? 'Clear deck selection'
-                  : 'Select all decks'
-              }
-              aria-label={
-                selectedDocIds.size === deckStats.length
-                  ? 'Clear deck selection'
-                  : 'Select all decks'
-              }
-              className={`h-6 px-1.5 border rounded-[2px] flex items-center justify-center cursor-pointer ${
-                selectedDocIds.size === deckStats.length && deckStats.length > 0
-                  ? 'border-metro-ink bg-metro-ink text-metro-bg'
-                  : 'border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink'
-              }`}
-            >
-              <CheckCheck className="w-3 h-3" />
-            </button>
-            {deckStats.length === 0 ? (
-              <span className="text-[11px] font-mono text-metro-muted">0</span>
-            ) : (
-              deckStats.map((d) => {
-                const active = selectedDocIds.has(d.id);
-                const isCurrent = d.id === activeDocId;
-                return (
-                  <button
-                    key={d.id}
-                    type="button"
-                    onClick={() => toggleDeck(d.id)}
-                    title={`${d.title} (${d.due} due / ${d.total} total)`}
-                    aria-pressed={active}
-                    className={`h-6 max-w-[200px] px-2 border rounded-[2px] flex items-center gap-1.5 text-[11px] cursor-pointer ${
-                      active
-                        ? 'border-metro-accent bg-metro-accent-soft text-metro-ink font-semibold'
-                        : 'border-metro-border bg-metro-bg text-metro-muted hover:text-metro-ink'
-                    }`}
-                  >
-                    {isCurrent && (
-                      <span className="w-1.5 h-1.5 rounded-full bg-metro-accent shrink-0" />
-                    )}
-                    <span className="truncate">{d.title}</span>
-                    <span className="text-[10px] font-mono tabular-nums text-metro-muted shrink-0">
-                      {scope === 'due' ? d.due : scope === 'new' ? d.fresh : d.total}
-                    </span>
-                  </button>
-                );
-              })
-            )}
-          </div>
-
-          {/* Row 2: Card Types & Scope */}
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            {/* Multi-toggle icon card type filter */}
-            <div className="inline-flex border border-metro-border bg-metro-bg rounded-[2px] overflow-hidden">
-              {(
-                [
-                  { id: 'all' as CardTypeFilter, label: 'All types', icon: LayoutGrid },
-                  { id: 'qa' as CardTypeFilter, label: 'Card (Front/Back & Images)', icon: FlipHorizontal2 },
-                  { id: 'cloze' as CardTypeFilter, label: 'Cloze', icon: TextCursorInput },
-                  { id: 'image-occlusion' as CardTypeFilter, label: 'Occlusion', icon: ScanEye },
-                ] as const
-              ).map((item, idx) => {
-                const Icon = item.icon;
-                const active = selectedTypes.has(item.id);
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => toggleType(item.id)}
-                    title={item.label}
-                    aria-label={item.label}
-                    aria-pressed={active}
-                    className={`h-7 w-8 flex items-center justify-center cursor-pointer ${
-                      idx > 0 ? 'border-l border-metro-border' : ''
-                    } ${
-                      active
-                        ? 'bg-metro-ink text-metro-bg'
-                        : 'text-metro-muted hover:text-metro-ink hover:bg-metro-surface'
-                    }`}
-                  >
-                    <Icon className="w-3.5 h-3.5" />
-                  </button>
-                );
-              })}
-            </div>
-
-            {/* Scope segmented toggle: Due / New / All */}
-            <div className="inline-flex border border-metro-border bg-metro-bg rounded-[2px] overflow-hidden">
-              {(
-                [
-                  { id: 'due' as StudyScope, label: 'Due', icon: Clock },
-                  { id: 'new' as StudyScope, label: 'New', icon: Sparkles },
-                  { id: 'all' as StudyScope, label: 'All', icon: Layers },
-                ] as const
-              ).map((item, idx) => {
-                const Icon = item.icon;
-                const active = scope === item.id;
-                return (
-                  <button
-                    key={item.id}
-                    type="button"
-                    onClick={() => setScope(item.id)}
-                    title={item.label}
-                    aria-label={item.label}
-                    aria-pressed={active}
-                    className={`h-7 px-2.5 flex items-center gap-1 text-[11px] font-medium cursor-pointer ${
-                      idx > 0 ? 'border-l border-metro-border' : ''
-                    } ${
-                      active
-                        ? 'bg-metro-accent text-metro-accent-ink font-semibold'
-                        : 'text-metro-muted hover:text-metro-ink hover:bg-metro-surface'
-                    }`}
-                  >
-                    <Icon className="w-3 h-3" />
-                    <span>{item.label}</span>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Row 2b: Card Deck / Subdeck Filter */}
-          {subDeckOptions.length > 0 && (
-            <div className="flex items-center gap-1 flex-wrap">
-              <button
-                type="button"
-                onClick={() => setSubDeckFilter('all')}
-                aria-pressed={subDeckFilter === 'all'}
-                className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
-                  subDeckFilter === 'all'
-                    ? 'bg-metro-ink text-metro-bg border-metro-ink font-semibold'
-                    : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink'
-                }`}
-              >
-                All Decks
-              </button>
-              <button
-                type="button"
-                onClick={() => setSubDeckFilter(DEFAULT_DECK_FILTER)}
-                aria-pressed={subDeckFilter === DEFAULT_DECK_FILTER}
-                className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
-                  subDeckFilter === DEFAULT_DECK_FILTER
-                    ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
-                    : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink'
-                }`}
-              >
-                General
-              </button>
-              {subDeckOptions.map((path) => {
-                const active = subDeckFilter.toLowerCase() === path.toLowerCase();
-                return (
-                  <button
-                    key={path}
-                    type="button"
-                    onClick={() => setSubDeckFilter(active ? 'all' : path)}
-                    aria-pressed={active}
-                    title={`Filter by ${path} (includes subdecks)`}
-                    className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
-                      active
-                        ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
-                        : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink hover:border-metro-accent'
-                    }`}
-                  >
-                    {path.split('::').join(' ▸ ')}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
-          {/* Row 3: Custom Tag Filter (only shown when cards have tags) */}
-          {cardTagOptions.length > 0 && (
-            <div className="flex items-center gap-1 flex-wrap">
-              <button
-                type="button"
-                onClick={() => setTagFilter('all')}
-                aria-pressed={tagFilter === 'all'}
-                className={`h-6 px-2 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
-                  tagFilter === 'all'
-                    ? 'bg-metro-ink text-metro-bg border-metro-ink font-semibold'
-                    : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink'
-                }`}
-              >
-                All
-              </button>
-              {cardTagOptions.map((tag) => {
-                const active = tagFilter.toLowerCase() === tag.toLowerCase();
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    onClick={() => setTagFilter(active ? 'all' : tag)}
-                    aria-pressed={active}
-                    className={`h-6 px-2 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
-                      active
-                        ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
-                        : 'bg-metro-bg text-metro-muted border-metro-border hover:text-metro-ink hover:border-metro-accent'
-                    }`}
-                  >
-                    #{tag}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-          {/* Row 4: Page-range cram filter */}
-          <div className="flex items-center gap-1.5 text-[10px] font-mono text-metro-muted">
-            <span>Pages:</span>
-            <input
-              type="number"
-              min={1}
-              value={pageFrom}
-              onChange={(e) => setPageFrom(e.target.value)}
-              placeholder="from"
-              aria-label="Filter start page"
-              className="w-14 h-5 px-1.5 bg-metro-bg border border-metro-border rounded-[2px] text-metro-ink focus:outline-none focus:border-metro-accent"
-            />
-            <span>–</span>
-            <input
-              type="number"
-              min={1}
-              value={pageTo}
-              onChange={(e) => setPageTo(e.target.value)}
-              placeholder="to"
-              aria-label="Filter end page"
-              className="w-14 h-5 px-1.5 bg-metro-bg border border-metro-border rounded-[2px] text-metro-ink focus:outline-none focus:border-metro-accent"
-            />
-            {(pageFrom || pageTo) && (
-              <button
-                type="button"
-                onClick={() => {
-                  setPageFrom('');
-                  setPageTo('');
-                }}
-                className="text-metro-accent hover:underline cursor-pointer"
-              >
-                Reset
-              </button>
-            )}
-          </div>
-        </div>
-      )}
-
       {/* Main Recall Stage */}
       <div className="flex-1 overflow-y-auto flex items-center justify-center p-4 sm:p-6">
         {activeQueueIds.length === 0 ? (
-          <div className="w-full max-w-md border border-dashed border-metro-border bg-metro-surface rounded-[2px] py-12 px-6 flex flex-col items-center gap-3 text-metro-muted">
+          <div className="w-full max-w-md border border-dashed border-metro-border bg-metro-surface rounded-[2px] py-10 px-6 flex flex-col items-center gap-3 text-metro-muted text-center">
             <GraduationCap className="w-7 h-7 opacity-40" />
-            <span className="text-xs font-mono tabular-nums">0</span>
-            {scope !== 'all' && cards.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setScope('all')}
-                title="Show all cards across selected decks"
-                className="h-8 px-3 border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center gap-1.5 text-xs font-medium cursor-pointer"
-              >
-                <Layers className="w-3.5 h-3.5" />
-                <span>All</span>
-              </button>
-            )}
+            <div className="space-y-1">
+              <div className="text-xs font-mono font-semibold text-metro-ink">
+                0 matching cards
+              </div>
+              {activeFilterSummary.length > 0 && (
+                <div className="text-[11px] text-metro-muted">
+                  Active: {activeFilterSummary.join(' · ')}
+                </div>
+              )}
+            </div>
+            <div className="flex items-center gap-2 flex-wrap justify-center">
+              {activeFilterCount > 0 && (
+                <button
+                  type="button"
+                  onClick={resetAllFilters}
+                  className="h-8 px-3 border border-metro-accent bg-metro-accent text-metro-accent-ink rounded-[2px] flex items-center gap-1.5 text-xs font-medium cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>Reset filters</span>
+                </button>
+              )}
+              {hiddenCount > 0 && !filters.includeHidden && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setFilters((prev) => ({ ...prev, includeHidden: true }))
+                  }
+                  className="h-8 px-3 border border-metro-border bg-metro-bg text-metro-ink hover:bg-metro-surface-alt rounded-[2px] flex items-center gap-1.5 text-xs font-medium cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  <span>Include {hiddenCount} hidden</span>
+                </button>
+              )}
+            </div>
           </div>
         ) : sessionDone ? (
           <div className="w-full max-w-md border border-metro-border bg-metro-surface rounded-[2px] p-6 flex flex-col items-center gap-4">
@@ -825,9 +636,20 @@ export const StudyModeModal: React.FC<StudyModeModalProps> = ({
                   <span className="flex items-center gap-1 min-w-0 text-metro-muted">
                     <FileText className="w-3 h-3 shrink-0" />
                     <span className="truncate font-medium text-metro-ink">
-                      {activeDoc?.title ?? 'Deck'}
+                      {activeDoc?.title ?? 'Source'}
                     </span>
                   </span>
+                  {normalizeDeckPath(activeCard.deck) && (
+                    <span
+                      className="hidden sm:inline-flex items-center gap-1 px-1.5 py-0.5 rounded-[2px] border border-metro-border bg-metro-surface text-[10px] font-mono text-metro-muted max-w-[180px] shrink-0"
+                      title={`Deck: ${normalizeDeckPath(activeCard.deck)}`}
+                    >
+                      <Folder className="w-2.5 h-2.5 text-metro-accent shrink-0" />
+                      <span className="truncate">
+                        {normalizeDeckPath(activeCard.deck).split('::').join(' ▸ ')}
+                      </span>
+                    </span>
+                  )}
                   {activeCard.type === 'image-occlusion' && maskCount > 0 && (
                     <span className="font-mono tabular-nums text-metro-muted shrink-0">
                       {targetIndices.length > 0

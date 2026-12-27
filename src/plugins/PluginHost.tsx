@@ -76,6 +76,7 @@ export const PluginHost: React.FC<PluginHostProps> = ({
     const onDown = (e: PointerEvent) => {
       const target = e.target as HTMLElement | null;
       if (target?.closest('[data-ui-id^="pinned-plugin-"]')) return;
+      if (target?.closest('[data-ui-id="study-buddy-widget"]')) return;
       if (panelRef.current && !panelRef.current.contains(e.target as Node)) {
         onClose();
       }
@@ -139,7 +140,7 @@ export const PluginHost: React.FC<PluginHostProps> = ({
       <div
         ref={panelRef}
         data-ui-id={`plugin-host-${manifest.id}`}
-        className="fixed top-12 right-3 z-50 w-[min(340px,calc(100vw-1.5rem))] border border-metro-border bg-metro-surface rounded-[2px] shadow-xl overflow-hidden"
+        className="fixed top-12 right-3 z-[70] w-[min(340px,calc(100vw-1.5rem))] border border-metro-border bg-metro-surface rounded-[2px] shadow-xl overflow-hidden max-h-[calc(100dvh-4rem)] overflow-y-auto"
       >
         <Suspense fallback={fallback}>
           <ActiveComponent ctx={ctx} onClose={onClose} />

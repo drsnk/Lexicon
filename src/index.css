@@ -177,6 +177,207 @@ body,
   }
 }
 
+/* 2D Study Buddy expressive mode animations (opt-in past global Metro reset) */
+@keyframes buddyIdle {
+  0%, 100% { transform: translateY(0) scaleY(1); }
+  50% { transform: translateY(-2.5px) scaleY(1.015); }
+}
+@keyframes buddyHappy {
+  0% { transform: translateY(0) scale(1, 1); }
+  22% { transform: translateY(-10px) scale(0.96, 1.05); }
+  45% { transform: translateY(0) scale(1.05, 0.94); }
+  65% { transform: translateY(-5px) scale(0.98, 1.02); }
+  100% { transform: translateY(0) scale(1, 1); }
+}
+@keyframes buddyCelebrate {
+  0%, 100% { transform: translateY(0) rotate(0deg); }
+  20% { transform: translateY(-12px) rotate(-6deg); }
+  40% { transform: translateY(0) rotate(0deg); }
+  65% { transform: translateY(-10px) rotate(6deg); }
+  85% { transform: translateY(0) rotate(0deg); }
+}
+@keyframes buddyBreathe {
+  0%, 100% { transform: scale(1, 1) translateY(0); }
+  38% { transform: scale(1.03, 1.04) translateY(-2px); }
+  66% { transform: scale(1.03, 1.04) translateY(-2px); }
+}
+@keyframes buddySleepy {
+  0%, 100% { transform: rotate(-2deg) translateY(0); }
+  50% { transform: rotate(3.5deg) translateY(2.5px); }
+}
+@keyframes buddyStretch {
+  0%, 100% { transform: scale(1, 1) translateY(0); }
+  40%, 60% { transform: scale(0.94, 1.09) translateY(-4px); }
+}
+@keyframes buddyNod {
+  0%, 100% { transform: rotate(0deg); }
+  30% { transform: rotate(-5deg) translateY(1.5px); }
+  60% { transform: rotate(4deg) translateY(1px); }
+}
+@keyframes buddyTilt {
+  0%, 100% { transform: rotate(6deg); }
+  50% { transform: rotate(-2deg); }
+}
+@keyframes buddyPerk {
+  0% { transform: translateY(0) scale(1); }
+  28% { transform: translateY(-6px) scale(1.03); }
+  55% { transform: translateY(0) scale(0.98); }
+  100% { transform: translateY(0) scale(1); }
+}
+@keyframes buddyShadowHop {
+  0%, 100% { transform: scaleX(1); opacity: 0.16; }
+  30%, 65% { transform: scaleX(0.76); opacity: 0.08; }
+}
+@keyframes buddyWingLFlap {
+  0%, 100% { transform: rotate(0deg); }
+  50% { transform: rotate(22deg); }
+}
+@keyframes buddyWingRFlap {
+  0%, 100% { transform: rotate(0deg); }
+  50% { transform: rotate(-22deg); }
+}
+@keyframes buddyWingLCheer {
+  0%, 100% { transform: rotate(28deg); }
+  50% { transform: rotate(52deg); }
+}
+@keyframes buddyWingRCheer {
+  0%, 100% { transform: rotate(-28deg); }
+  50% { transform: rotate(-52deg); }
+}
+@keyframes buddyWingRRaise {
+  0%, 100% { transform: rotate(-36deg); }
+  50% { transform: rotate(-48deg); }
+}
+@keyframes buddyWingRPat {
+  0%, 100% { transform: rotate(-10deg); }
+  50% { transform: rotate(12deg); }
+}
+@keyframes buddyWingLStretch {
+  0%, 100% { transform: rotate(0deg); }
+  45%, 65% { transform: rotate(34deg); }
+}
+@keyframes buddyWingRStretch {
+  0%, 100% { transform: rotate(0deg); }
+  45%, 65% { transform: rotate(-34deg); }
+}
+@keyframes buddyWingLRest {
+  0%, 100% { transform: rotate(8deg); }
+  50% { transform: rotate(16deg); }
+}
+@keyframes buddyWingRRest {
+  0%, 100% { transform: rotate(-8deg); }
+  50% { transform: rotate(-16deg); }
+}
+@keyframes buddyBlink {
+  0%, 92%, 100% { opacity: 0; }
+  94%, 97% { opacity: 1; }
+}
+@keyframes buddyTassel {
+  0%, 100% { transform: rotate(-5deg); }
+  50% { transform: rotate(7deg); }
+}
+@keyframes buddyEyeScan {
+  0%, 100% { transform: translateX(-3px); }
+  50% { transform: translateX(3px); }
+}
+@keyframes buddyEyeScanSm {
+  0%, 100% { transform: translateX(-2px); }
+  50% { transform: translateX(2px); }
+}
+@keyframes buddySteam {
+  0% { transform: translateY(4px); opacity: 0; }
+  35% { opacity: 0.52; }
+  100% { transform: translateY(-9px); opacity: 0; }
+}
+@keyframes buddyZzz {
+  0% { transform: translate(0, 4px) scale(0.75); opacity: 0; }
+  35% { opacity: 1; }
+  100% { transform: translate(8px, -12px) scale(1.08); opacity: 0; }
+}
+@keyframes buddyFloat {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(-4px); }
+}
+@keyframes buddySpark {
+  0%, 100% { transform: scale(0.88); opacity: 0.78; }
+  50% { transform: scale(1.12); opacity: 1; }
+}
+@keyframes buddyBulb {
+  0%, 100% { transform: scale(1) rotate(-3deg); }
+  50% { transform: scale(1.08) rotate(3deg); }
+}
+@keyframes buddyDrop {
+  0%, 100% { transform: translateY(-2px); }
+  50% { transform: translateY(4px); }
+}
+@keyframes buddyArrowUp {
+  0%, 100% { transform: translateY(2px); }
+  50% { transform: translateY(-5px); }
+}
+@keyframes buddyDroop {
+  0%, 100% { transform: translateY(0); }
+  50% { transform: translateY(2.2px); }
+}
+
+.buddy-anim-idle { animation-name: buddyIdle !important; animation-duration: 3.4s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-happy { animation-name: buddyHappy !important; animation-duration: 0.85s !important; animation-iteration-count: 2 !important; animation-timing-function: ease-out !important; }
+.buddy-anim-celebrate { animation-name: buddyCelebrate !important; animation-duration: 1.05s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-breathe { animation-name: buddyBreathe !important; animation-duration: 12s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-sleepy { animation-name: buddySleepy !important; animation-duration: 3.2s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-stretch { animation-name: buddyStretch !important; animation-duration: 2.8s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-nod { animation-name: buddyNod !important; animation-duration: 2.2s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-tilt { animation-name: buddyTilt !important; animation-duration: 2.6s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-perk { animation-name: buddyPerk !important; animation-duration: 0.7s !important; animation-iteration-count: 1 !important; animation-timing-function: ease-out !important; }
+.buddy-shadow-hop { animation-name: buddyShadowHop !important; animation-duration: 0.85s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-wing-l-flap { animation-name: buddyWingLFlap !important; animation-duration: 0.35s !important; animation-iteration-count: infinite !important; }
+.buddy-wing-r-flap { animation-name: buddyWingRFlap !important; animation-duration: 0.35s !important; animation-iteration-count: infinite !important; }
+.buddy-wing-l-cheer { animation-name: buddyWingLCheer !important; animation-duration: 0.45s !important; animation-iteration-count: infinite !important; }
+.buddy-wing-r-cheer { animation-name: buddyWingRCheer !important; animation-duration: 0.45s !important; animation-iteration-count: infinite !important; }
+.buddy-wing-r-raise { animation-name: buddyWingRRaise !important; animation-duration: 1.4s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-wing-r-pat { animation-name: buddyWingRPat !important; animation-duration: 1.2s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-wing-l-stretch { animation-name: buddyWingLStretch !important; animation-duration: 2.8s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-wing-r-stretch { animation-name: buddyWingRStretch !important; animation-duration: 2.8s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-wing-l-rest { animation-name: buddyWingLRest !important; animation-duration: 12s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-wing-r-rest { animation-name: buddyWingRRest !important; animation-duration: 12s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-blink { animation-name: buddyBlink !important; animation-duration: 4.8s !important; animation-iteration-count: infinite !important; }
+.buddy-anim-tassel { animation-name: buddyTassel !important; animation-duration: 3.1s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-eyescan { animation-name: buddyEyeScan !important; animation-duration: 3.4s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-eyescan-sm { animation-name: buddyEyeScanSm !important; animation-duration: 3.4s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-steam-1 { animation-name: buddySteam !important; animation-duration: 2.2s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-out !important; }
+.buddy-anim-steam-2 { animation-name: buddySteam !important; animation-duration: 2.2s !important; animation-delay: 1.05s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-out !important; }
+.buddy-anim-zzz-1 { animation-name: buddyZzz !important; animation-duration: 2.4s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-out !important; }
+.buddy-anim-zzz-2 { animation-name: buddyZzz !important; animation-duration: 2.4s !important; animation-delay: 1.1s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-out !important; }
+.buddy-anim-float-gentle { animation-name: buddyFloat !important; animation-duration: 2.4s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-spark { animation-name: buddySpark !important; animation-duration: 1.1s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-bulb { animation-name: buddyBulb !important; animation-duration: 1.8s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-drop { animation-name: buddyDrop !important; animation-duration: 1.7s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-arrow-up { animation-name: buddyArrowUp !important; animation-duration: 1.6s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-droop { animation-name: buddyDroop !important; animation-duration: 3.2s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+@keyframes buddyTail {
+  0%, 100% { transform: rotate(-6deg); }
+  50% { transform: rotate(9deg); }
+}
+@keyframes buddyTailFast {
+  0%, 100% { transform: rotate(-16deg); }
+  50% { transform: rotate(18deg); }
+}
+@keyframes buddyEarWiggle {
+  0%, 88%, 100% { transform: rotate(0deg); }
+  92% { transform: rotate(-8deg); }
+  96% { transform: rotate(4deg); }
+}
+.buddy-anim-tail { animation-name: buddyTail !important; animation-duration: 2.8s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-tail-fast { animation-name: buddyTailFast !important; animation-duration: 0.48s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+.buddy-anim-ear { animation-name: buddyEarWiggle !important; animation-duration: 4.4s !important; animation-iteration-count: infinite !important; animation-timing-function: ease-in-out !important; }
+
+@media (prefers-reduced-motion: reduce) {
+  [class*="buddy-anim-"],
+  [class*="buddy-wing-"],
+  .buddy-shadow-hop {
+    animation-name: none !important;
+  }
+}
+
 /* Crisp thin scrollbars matching Metro sharp geometry */
 ::-webkit-scrollbar {
   width: 8px;

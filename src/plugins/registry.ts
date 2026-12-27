@@ -1,6 +1,7 @@
 import {
   AlertTriangle,
   BarChart3,
+  Bird,
   BookA,
   Bookmark,
   Calculator,
@@ -199,6 +200,15 @@ export const PLUGIN_MANIFESTS: LexiconPluginManifest[] = [
     presentation: 'popover',
     defaultEnabled: true,
     load: () => import('./custom-theme/CustomThemePlugin'),
+  },
+  {
+    id: 'study-buddy',
+    label: 'Study Buddy',
+    description: '12 optional 2D animal & bird companions with tips, goals, break cues, and ambient sound',
+    icon: Bird,
+    presentation: 'popover',
+    defaultEnabled: false,
+    load: () => import('./study-buddy/StudyBuddyPlugin'),
   },
   {
     id: 'export',

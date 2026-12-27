@@ -142,6 +142,9 @@ import { PdfToolsPopover } from './features/pdf/PdfToolsPopover';
 const LibraryView = React.lazy(() =>
   import('./components/LibraryView').then((m) => ({ default: m.LibraryView }))
 );
+const StudyBuddyWidget = React.lazy(() =>
+  import('./plugins/study-buddy/StudyBuddyWidget').then((m) => ({ default: m.StudyBuddyWidget }))
+);
 const AIConfigModal = React.lazy(() =>
   import('./components/AIConfigModal').then((m) => ({ default: m.AIConfigModal }))
 );
@@ -3466,6 +3469,21 @@ export default function App() {
       />
 
       <FocusRulerOverlay enabled={Boolean(enabledPlugins['focus-ruler'])} />
+
+      {enabledPlugins['study-buddy'] && (
+        <Suspense fallback={null}>
+          <StudyBuddyWidget
+            enabled
+            dueCount={flashcards.filter((c) => c.dueDate <= Date.now()).length}
+            currentPage={currentPage}
+            pageCount={activeDoc?.pageCount ?? 0}
+            activeDocTitle={activeDoc?.title}
+            onOpenSettings={() =>
+              setActivePluginId((prev) => (prev === 'study-buddy' ? null : 'study-buddy'))
+            }
+          />
+        </Suspense>
+      )}
 
       <OfflineIndicator />
     </div>

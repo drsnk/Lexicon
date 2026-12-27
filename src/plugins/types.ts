@@ -30,6 +30,7 @@ export type PluginId =
   | 'exam-planner'
   | 'compare-notes'
   | 'custom-theme'
+  | 'study-buddy'
   | 'export';
 
 export type PluginPlacement = 'tabbar' | 'toolbar';
@@ -111,4 +112,54 @@ export type PluginEventMap = {
   'focus-ruler-changed': { enabled: boolean; yPct: number; heightPx: number; opacity: number; tint: 'neutral' | 'amber' | 'cobalt' };
   'custom-plugins-changed': { count: number };
   'placements-changed': { placements: PluginPlacementMap };
+  'study-buddy-changed': {
+    visible: boolean;
+    minimized: boolean;
+    corner: 'bottom-right' | 'bottom-left';
+    customPos: { xPct: number; yPct: number } | null;
+    character:
+      | 'owl'
+      | 'cat'
+      | 'fox'
+      | 'penguin'
+      | 'bunny'
+      | 'frog'
+      | 'robin'
+      | 'duck'
+      | 'panda'
+      | 'bear'
+      | 'shiba'
+      | 'turtle';
+    petName: string;
+    finish: 'porcelain' | 'sage' | 'cobalt';
+    breakIntervalMin: number;
+    breakDurationMin: number;
+    dailyGoal: number;
+    quietMode: boolean;
+    syncTimer: boolean;
+    idleNapEnabled: boolean;
+    eyeRestEnabled: boolean;
+    hydrationEnabled: boolean;
+    autoTipsEnabled: boolean;
+    tipIntervalMin: number;
+    soundEnabled: boolean;
+    ambientSound: 'off' | 'brown' | 'rain';
+    ambientVolume: number;
+    customReminders: string[];
+  };
+  'study-buddy-preview': {
+    mode:
+      | 'idle'
+      | 'happy'
+      | 'celebrate'
+      | 'encourage'
+      | 'thinking'
+      | 'tip'
+      | 'eye'
+      | 'hydration'
+      | 'posture'
+      | 'break'
+      | 'sleepy'
+      | 'paused';
+  };
 };

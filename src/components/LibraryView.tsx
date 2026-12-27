@@ -9,12 +9,14 @@ import {
   FileText,
   Folder,
   FolderInput,
+  FolderPlus,
   Highlighter,
   Layers,
   LayoutGrid,
   Library,
   List,
   Loader2,
+  Pencil,
   Plus,
   Search,
   Square,
@@ -29,9 +31,12 @@ import {
 } from '../db/schema';
 import { PdfCoverThumb } from '../features/library/PdfCoverThumb';
 import {
+  addSavedFolder,
   listUniqueFolders,
-  matchesStatusFilter,
-  type LibraryStatusFilter,
+  loadSavedFolders,
+  normalizeFolderName,
+  removeSavedFolder,
+  renameSavedFolder,
 } from '../features/library/folderHelpers';
 
 interface LibraryViewProps {
@@ -46,7 +51,7 @@ interface LibraryViewProps {
   importError?: string | null;
   canReturnToReader: boolean;
   onReturnToReader: () => void;
-  onImportFiles: (files: FileList) => Promise<void>;
+  onImportFiles: (files: FileList, targetFolder?: string) => Promise<void>;
   onOpenDocument: (docId: string) => void;
   onOpenInSplit?: (docId: string) => void;
   onDeleteDocument: (docId: string) => void;
@@ -110,8 +115,14 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
   onMoveDocumentsToFolder,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [savedFolders, setSavedFolders] = useState<string[]>(() => loadSavedFolders());
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [renamingFolder, setRenamingFolder] = useState(false);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [confirmDeleteFolder, setConfirmDeleteFolder] = useState(false);
+  const [dropFolderTarget, setDropFolderTarget] = useState<string | null>(null);
   const [folderFilter, setFolderFilter] = useState<string>('all');
-  const [statusFilter, setStatusFilter] = useState<LibraryStatusFilter>('all');
   const [bulkFolderInput, setBulkFolderInput] = useState('');
   const [query, setQuery] = useState('');
   const [sortBy, setSortBy] = useState<SortKey>('recent');
@@ -183,7 +194,22 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     return { docs: documents.length, pages, highlights, cards, due };
   }, [documents, statsByDoc]);
 
-  const folderOptions = useMemo(() => listUniqueFolders(documents), [documents]);
+  const folderOptions = useMemo(
+    () => listUniqueFolders(documents, savedFolders),
+    [documents, savedFolders]
+  );
+
+  const folderCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const d of documents) {
+      const f = normalizeFolderName(d.folder);
+      map.set(f, (map.get(f) ?? 0) + 1);
+    }
+    return map;
+  }, [documents]);
+
+  const activeCustomFolder =
+    folderFilter !== 'all' && folderFilter.toLowerCase() !== 'library' ? folderFilter : null;
 
   const visibleDocs = useMemo(() => {
     const q = query.trim().toLowerCase();
@@ -191,11 +217,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       if (q && !d.title.toLowerCase().includes(q) && !d.fileName.toLowerCase().includes(q)) {
         return false;
       }
-      if (folderFilter !== 'all' && (d.folder || 'Library') !== folderFilter) {
-        return false;
-      }
-      const stats = statsByDoc[d.id] ?? { highlights: 0, cards: 0, dueCards: 0 };
-      if (!matchesStatusFilter(d, statusFilter, stats)) {
+      if (folderFilter !== 'all' && normalizeFolderName(d.folder) !== folderFilter) {
         return false;
       }
       return true;
@@ -207,7 +229,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       return (b.lastOpenedAt || b.addedAt || 0) - (a.lastOpenedAt || a.addedAt || 0);
     });
     return filtered;
-  }, [documents, query, sortBy, folderFilter, statusFilter, statsByDoc]);
+  }, [documents, query, sortBy, folderFilter]);
 
   // Keep focusedIndex in bounds and drop deleted IDs from selection
   useEffect(() => {
@@ -326,11 +348,102 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
     )[0];
   }, [documents]);
 
+  const handleCreateFolder = () => {
+    const clean = normalizeFolderName(newFolderName);
+    if (!newFolderName.trim()) return;
+    if (clean.toLowerCase() !== 'library') {
+      const next = addSavedFolder(clean);
+      setSavedFolders(next);
+      setFolderFilter(clean);
+    }
+    setNewFolderName('');
+    setCreatingFolder(false);
+    setConfirmDeleteFolder(false);
+    setRenamingFolder(false);
+  };
+
+  const handleRenameFolderSubmit = async () => {
+    if (!activeCustomFolder) return;
+    const nextName = normalizeFolderName(renameDraft);
+    if (!renameDraft.trim() || nextName === activeCustomFolder) {
+      setRenamingFolder(false);
+      return;
+    }
+    const idsInFolder = documents
+      .filter((d) => normalizeFolderName(d.folder) === activeCustomFolder)
+      .map((d) => d.id);
+    const updatedFolders = renameSavedFolder(activeCustomFolder, nextName);
+    setSavedFolders(updatedFolders);
+    if (idsInFolder.length > 0 && onMoveDocumentsToFolder) {
+      await onMoveDocumentsToFolder(idsInFolder, nextName);
+    }
+    setFolderFilter(nextName);
+    setRenamingFolder(false);
+    setRenameDraft('');
+  };
+
+  const handleDeleteFolderConfirm = async () => {
+    if (!activeCustomFolder) return;
+    const idsInFolder = documents
+      .filter((d) => normalizeFolderName(d.folder) === activeCustomFolder)
+      .map((d) => d.id);
+    if (idsInFolder.length > 0 && onMoveDocumentsToFolder) {
+      await onMoveDocumentsToFolder(idsInFolder, 'Library');
+    }
+    setSavedFolders(removeSavedFolder(activeCustomFolder));
+    setConfirmDeleteFolder(false);
+    setFolderFilter('all');
+  };
+
+  const handleMoveSingleDoc = (docId: string, folder: string) => {
+    if (!onMoveDocumentsToFolder) return;
+    const clean = normalizeFolderName(folder);
+    if (clean.toLowerCase() !== 'library') {
+      setSavedFolders(addSavedFolder(clean));
+    }
+    void onMoveDocumentsToFolder([docId], clean);
+  };
+
+  const handleDocDragStart = (e: React.DragEvent, docId: string) => {
+    const ids = selectedSet.has(docId) ? selectedIds : [docId];
+    e.dataTransfer.setData('application/x-lexicon-doc-ids', JSON.stringify(ids));
+    e.dataTransfer.effectAllowed = 'move';
+  };
+
+  const handleFolderDrop = (e: React.DragEvent, targetFolder: string) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setDropFolderTarget(null);
+    if (!onMoveDocumentsToFolder) return;
+    const raw = e.dataTransfer.getData('application/x-lexicon-doc-ids');
+    if (!raw) return;
+    try {
+      const ids = JSON.parse(raw);
+      if (Array.isArray(ids) && ids.length > 0) {
+        const clean = normalizeFolderName(targetFolder);
+        if (clean.toLowerCase() !== 'library') {
+          setSavedFolders(addSavedFolder(clean));
+        }
+        void onMoveDocumentsToFolder(
+          ids.filter((id): id is string => typeof id === 'string'),
+          clean
+        );
+        setSelectedIds([]);
+      }
+    } catch {
+      // ignore invalid drag payload
+    }
+  };
+
   const handleDrop = async (e: React.DragEvent) => {
     e.preventDefault();
     setIsDraggingOver(false);
+    if (e.dataTransfer.getData('application/x-lexicon-doc-ids')) return;
     if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
-      await onImportFiles(e.dataTransfer.files);
+      await onImportFiles(
+        e.dataTransfer.files,
+        activeCustomFolder ?? undefined
+      );
     }
   };
 
@@ -339,6 +452,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
       data-ui-id="integrated-library-view"
       className="fixed inset-0 z-40 bg-metro-bg flex flex-col overflow-hidden"
       onDragOver={(e) => {
+        if (e.dataTransfer.types.includes('application/x-lexicon-doc-ids')) return;
         e.preventDefault();
         if (!isDraggingOver) setIsDraggingOver(true);
       }}
@@ -475,7 +589,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             className="hidden"
             onChange={async (e) => {
               if (e.target.files && e.target.files.length > 0) {
-                await onImportFiles(e.target.files);
+                await onImportFiles(e.target.files, activeCustomFolder ?? undefined);
                 e.target.value = '';
               }
             }}
@@ -515,8 +629,11 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
-                  const targetFolder = bulkFolderInput.trim();
-                  if (!targetFolder) return;
+                  const targetFolder = normalizeFolderName(bulkFolderInput);
+                  if (!bulkFolderInput.trim()) return;
+                  if (targetFolder.toLowerCase() !== 'library') {
+                    setSavedFolders(addSavedFolder(targetFolder));
+                  }
                   void onMoveDocumentsToFolder(selectedIds, targetFolder);
                   setBulkFolderInput('');
                   setSelectedIds([]);
@@ -578,66 +695,218 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
         </div>
       )}
 
-      {/* Compact Folder & Smart Filter Strip */}
-      {documents.length > 0 && (
-        <div className="shrink-0 px-4 py-1.5 border-b border-metro-border bg-metro-bg flex items-center justify-between gap-2 overflow-x-auto no-scrollbar">
-          <div className="flex items-center gap-1 shrink-0">
-            <button
-              type="button"
-              onClick={() => setFolderFilter('all')}
-              className={`h-5 px-2 text-[10.5px] font-mono rounded-[2px] border cursor-pointer ${
-                folderFilter === 'all'
-                  ? 'bg-metro-ink text-metro-bg border-metro-ink font-semibold'
-                  : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink'
-              }`}
-            >
-              All Folders
-            </button>
-            {folderOptions.map((folder) => {
-              const active = folderFilter === folder;
-              return (
-                <button
-                  key={folder}
-                  type="button"
-                  onClick={() => setFolderFilter(active ? 'all' : folder)}
-                  className={`h-5 px-2 text-[10.5px] font-mono rounded-[2px] border flex items-center gap-1 cursor-pointer ${
-                    active
-                      ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
-                      : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink'
-                  }`}
-                >
-                  <Folder className="w-2.5 h-2.5" />
-                  <span>{folder}</span>
-                </button>
-              );
-            })}
-          </div>
-          <div className="flex items-center gap-1 shrink-0">
-            {(
-              [
-                ['all', 'All'],
-                ['unread', 'Unread'],
-                ['in-progress', 'Reading'],
-                ['due-cards', 'Due'],
-                ['annotated', 'Annotated'],
-              ] as Array<[LibraryStatusFilter, string]>
-            ).map(([id, label]) => (
+      {/* Folder Management & Smart Filter Strip */}
+      <div className="shrink-0 px-4 py-1.5 border-b border-metro-border bg-metro-bg flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-1 flex-wrap min-w-0">
+          <button
+            type="button"
+            onClick={() => {
+              setFolderFilter('all');
+              setRenamingFolder(false);
+              setConfirmDeleteFolder(false);
+            }}
+            className={`h-6 px-2 text-[10.5px] font-mono rounded-[2px] border cursor-pointer ${
+              folderFilter === 'all'
+                ? 'bg-metro-ink text-metro-bg border-metro-ink font-semibold'
+                : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink'
+            }`}
+          >
+            All ({documents.length})
+          </button>
+
+          {folderOptions.map((folder) => {
+            const active = folderFilter === folder;
+            const isDropTarget = dropFolderTarget === folder;
+            const count = folderCounts.get(folder) ?? 0;
+            return (
               <button
-                key={id}
+                key={folder}
                 type="button"
-                onClick={() => setStatusFilter(id)}
-                className={`h-5 px-1.5 text-[10px] font-mono rounded-[2px] border cursor-pointer ${
-                  statusFilter === id
-                    ? 'border-metro-accent bg-metro-accent-soft text-metro-accent font-semibold'
-                    : 'border-metro-border bg-metro-surface text-metro-muted hover:text-metro-ink'
+                onClick={() => {
+                  setFolderFilter(active ? 'all' : folder);
+                  setRenamingFolder(false);
+                  setConfirmDeleteFolder(false);
+                }}
+                onDragOver={(e) => {
+                  if (!onMoveDocumentsToFolder) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = 'move';
+                  if (dropFolderTarget !== folder) setDropFolderTarget(folder);
+                }}
+                onDragLeave={() => {
+                  if (dropFolderTarget === folder) setDropFolderTarget(null);
+                }}
+                onDrop={(e) => handleFolderDrop(e, folder)}
+                title={`Click to filter · Drop PDFs here to move into "${folder}"`}
+                className={`h-6 px-2 text-[10.5px] font-mono rounded-[2px] border flex items-center gap-1 cursor-pointer ${
+                  isDropTarget
+                    ? 'border-metro-accent bg-metro-accent text-metro-accent-ink ring-1 ring-metro-accent'
+                    : active
+                    ? 'bg-metro-accent text-metro-accent-ink border-metro-accent font-semibold'
+                    : 'bg-metro-surface text-metro-muted border-metro-border hover:text-metro-ink'
                 }`}
               >
-                {label}
+                <Folder className="w-2.5 h-2.5 shrink-0" />
+                <span>{folder}</span>
+                <span className="opacity-70 tabular-nums">{count}</span>
               </button>
-            ))}
-          </div>
+            );
+          })}
+
+          {creatingFolder ? (
+            <form
+              onSubmit={(e) => {
+                e.preventDefault();
+                handleCreateFolder();
+              }}
+              className="flex items-center gap-1"
+            >
+              <input
+                type="text"
+                autoFocus
+                maxLength={40}
+                value={newFolderName}
+                onChange={(e) => setNewFolderName(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape') {
+                    setCreatingFolder(false);
+                    setNewFolderName('');
+                  }
+                }}
+                placeholder="Folder name…"
+                aria-label="New folder name"
+                className="h-6 w-32 px-2 text-[11px] bg-metro-surface border border-metro-accent rounded-[2px] text-metro-ink focus:outline-none"
+              />
+              <button
+                type="submit"
+                disabled={!newFolderName.trim()}
+                className="h-6 px-2 bg-metro-accent text-metro-accent-ink text-[10.5px] font-semibold rounded-[2px] cursor-pointer disabled:opacity-40"
+              >
+                Create
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setCreatingFolder(false);
+                  setNewFolderName('');
+                }}
+                aria-label="Cancel new folder"
+                className="h-6 w-6 border border-metro-border bg-metro-surface text-metro-muted hover:text-metro-ink rounded-[2px] flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setCreatingFolder(true);
+                setRenamingFolder(false);
+                setConfirmDeleteFolder(false);
+              }}
+              className="h-6 px-2 text-[10.5px] font-mono rounded-[2px] border border-dashed border-metro-border bg-metro-surface text-metro-muted hover:text-metro-accent hover:border-metro-accent flex items-center gap-1 cursor-pointer"
+            >
+              <FolderPlus className="w-3 h-3" />
+              <span>New Folder</span>
+            </button>
+          )}
+
+          {activeCustomFolder && !creatingFolder && (
+            <div className="flex items-center gap-1 pl-1 ml-1 border-l border-metro-border">
+              {renamingFolder ? (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleRenameFolderSubmit();
+                  }}
+                  className="flex items-center gap-1"
+                >
+                  <input
+                    type="text"
+                    autoFocus
+                    maxLength={40}
+                    value={renameDraft}
+                    onChange={(e) => setRenameDraft(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setRenamingFolder(false);
+                        setRenameDraft('');
+                      }
+                    }}
+                    aria-label="Rename folder"
+                    className="h-6 w-28 px-2 text-[11px] bg-metro-surface border border-metro-accent rounded-[2px] text-metro-ink focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    className="h-6 px-2 bg-metro-accent text-metro-accent-ink text-[10.5px] font-semibold rounded-[2px] cursor-pointer"
+                  >
+                    Save
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenamingFolder(false);
+                      setRenameDraft('');
+                    }}
+                    aria-label="Cancel rename"
+                    className="h-6 w-6 border border-metro-border bg-metro-surface text-metro-muted rounded-[2px] flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                </form>
+              ) : confirmDeleteFolder ? (
+                <div className="flex items-center gap-1">
+                  <span className="text-[10.5px] text-metro-muted">
+                    Move PDFs to Library & delete?
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleDeleteFolderConfirm()}
+                    className="h-6 px-2 bg-metro-danger text-white text-[10.5px] font-semibold rounded-[2px] cursor-pointer"
+                  >
+                    Delete
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmDeleteFolder(false)}
+                    className="h-6 px-2 border border-metro-border bg-metro-surface text-[10.5px] text-metro-muted rounded-[2px] cursor-pointer"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameDraft(activeCustomFolder);
+                      setRenamingFolder(true);
+                      setConfirmDeleteFolder(false);
+                    }}
+                    title={`Rename "${activeCustomFolder}"`}
+                    className="h-6 px-1.5 border border-metro-border bg-metro-surface text-metro-muted hover:text-metro-ink rounded-[2px] flex items-center gap-1 text-[10px] cursor-pointer"
+                  >
+                    <Pencil className="w-2.5 h-2.5" />
+                    <span className="hidden sm:inline">Rename</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setConfirmDeleteFolder(true);
+                      setRenamingFolder(false);
+                    }}
+                    title={`Delete folder "${activeCustomFolder}" (PDFs stay in Library)`}
+                    className="h-6 px-1.5 border border-metro-border bg-metro-surface text-metro-muted hover:text-metro-danger rounded-[2px] flex items-center gap-1 text-[10px] cursor-pointer"
+                  >
+                    <Trash2 className="w-2.5 h-2.5" />
+                    <span className="hidden sm:inline">Delete</span>
+                  </button>
+                </>
+              )}
+            </div>
+          )}
         </div>
-      )}
+      </div>
 
       {/* Status banners */}
       {importing && importStatus && (
@@ -697,11 +966,17 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
             <FileText className="w-8 h-8 text-metro-muted opacity-40" />
             <div className="space-y-1">
               <div className="text-xs font-semibold text-metro-ink">
-                {query ? 'No matching PDFs' : 'Your Library is empty'}
+                {query
+                  ? 'No matching PDFs'
+                  : activeCustomFolder
+                  ? `"${activeCustomFolder}" is empty`
+                  : 'Your Library is empty'}
               </div>
               <p className="text-[11px] text-metro-muted">
                 {query
                   ? 'Try clearing your filter or search term.'
+                  : activeCustomFolder
+                  ? 'Import PDFs here, drag files onto this folder chip, or use the folder dropdown on any PDF.'
                   : 'Drop PDFs anywhere here or import from your device.'}
               </p>
             </div>
@@ -712,7 +987,7 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                 className="h-8 px-3 bg-metro-accent text-metro-accent-ink rounded-[2px] flex items-center gap-1.5 text-xs font-semibold cursor-pointer"
               >
                 <Plus className="w-3.5 h-3.5" />
-                <span>Import PDF</span>
+                <span>{activeCustomFolder ? `Import into ${activeCustomFolder}` : 'Import PDF'}</span>
               </button>
             )}
           </div>
@@ -730,6 +1005,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               return (
                 <div
                   key={doc.id}
+                  draggable={Boolean(onMoveDocumentsToFolder)}
+                  onDragStart={(e) => handleDocDragStart(e, doc.id)}
                   onClick={() => onOpenDocument(doc.id)}
                   onMouseEnter={() => setFocusedIndex(idx)}
                   role="button"
@@ -855,6 +1132,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                         </>
                       ) : (
                         <>
+                          {onMoveDocumentsToFolder && (
+                            <select
+                              value={normalizeFolderName(doc.folder)}
+                              onChange={(e) => handleMoveSingleDoc(doc.id, e.target.value)}
+                              aria-label={`Move ${doc.title} to folder`}
+                              title="Move to folder"
+                              className="h-5 max-w-[82px] px-1 text-[9.5px] font-mono bg-metro-bg border border-metro-border text-metro-muted hover:text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent cursor-pointer"
+                            >
+                              {folderOptions.map((f) => (
+                                <option key={f} value={f}>
+                                  {f}
+                                </option>
+                              ))}
+                            </select>
+                          )}
                           {canOpenInSplit && onOpenInSplit && (
                             <button
                               type="button"
@@ -901,6 +1193,8 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
               return (
                 <div
                   key={doc.id}
+                  draggable={Boolean(onMoveDocumentsToFolder)}
+                  onDragStart={(e) => handleDocDragStart(e, doc.id)}
                   onClick={() => onOpenDocument(doc.id)}
                   onMouseEnter={() => setFocusedIndex(idx)}
                   role="button"
@@ -1019,6 +1313,21 @@ export const LibraryView: React.FC<LibraryViewProps> = ({
                       </>
                     ) : (
                       <>
+                        {onMoveDocumentsToFolder && (
+                          <select
+                            value={normalizeFolderName(doc.folder)}
+                            onChange={(e) => handleMoveSingleDoc(doc.id, e.target.value)}
+                            aria-label={`Move ${doc.title} to folder`}
+                            title="Move to folder"
+                            className="h-6 max-w-[110px] px-1.5 text-[10px] font-mono bg-metro-bg border border-metro-border text-metro-muted hover:text-metro-ink rounded-[2px] focus:outline-none focus:border-metro-accent cursor-pointer"
+                          >
+                            {folderOptions.map((f) => (
+                              <option key={f} value={f}>
+                                {f}
+                              </option>
+                            ))}
+                          </select>
+                        )}
                         {canOpenInSplit && onOpenInSplit && (
                           <button
                             type="button"

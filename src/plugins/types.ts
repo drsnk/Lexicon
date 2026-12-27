@@ -4,11 +4,13 @@ import type {
   FlashcardRecord,
   FocusPinRecord,
   HighlightRecord,
+  KeyboardShortcutsConfig,
   LexiconDocument,
   NormalizedRect,
   PageCropConfig,
   PageTheme,
   ReaderMode,
+  TocItem,
 } from '../db/schema';
 
 export type PluginId =
@@ -31,6 +33,10 @@ export type PluginId =
   | 'compare-notes'
   | 'custom-theme'
   | 'study-buddy'
+  | 'figure-extractor'
+  | 'auto-toc'
+  | 'reading-heatmap'
+  | 'keyboard-shortcuts'
   | 'export';
 
 export type PluginPlacement = 'tabbar' | 'toolbar';
@@ -81,6 +87,10 @@ export interface PluginHostContext {
   openTagManager?: () => void;
   openPlugin: (pluginId: AnyPluginId) => void;
   closePlugin: () => void;
+  shortcuts?: KeyboardShortcutsConfig;
+  setShortcuts?: (next: KeyboardShortcutsConfig) => void;
+  setRecordingShortcut?: (recording: boolean) => void;
+  updateDocumentToc?: (docId: string, toc: TocItem[]) => Promise<void>;
   /** Called after backup restore or plugin data imports so host reloads active doc state */
   refreshWorkspace: () => Promise<void>;
 }

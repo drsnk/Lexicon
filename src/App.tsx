@@ -99,6 +99,7 @@ import { RightCompanion, type CompanionTab } from './components/RightCompanion';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PluginHost } from './plugins/PluginHost';
 import { PinnedPluginStrip } from './plugins/PinnedPluginStrip';
+import { recordPageVisit } from './plugins/reading-heatmap/tracker';
 import {
   emitPluginEvent,
   loadEnabledPlugins,
@@ -713,6 +714,20 @@ export default function App() {
     updateDocumentMeta(docId, { lastPage: page, lastOpenedAt: Date.now() }).catch(() => {});
   }, []);
 
+  const lastRecordedPageRef = useRef<string>('');
+  useEffect(() => {
+    if (!activeDocId || !currentPage || currentPage < 1) return;
+    const key = `${activeDocId}:${currentPage}`;
+    if (lastRecordedPageRef.current === key) return;
+    lastRecordedPageRef.current = key;
+    recordPageVisit(activeDocId, currentPage);
+    emitPluginEvent('page-changed', {
+      docId: activeDocId,
+      page: currentPage,
+      pageCount: activeDoc?.pageCount ?? 0,
+    });
+  }, [activeDocId, currentPage, activeDoc?.pageCount]);
+
   useEffect(() => {
     return () => {
       flushPendingLastPage();
@@ -1103,17 +1118,18 @@ export default function App() {
   }, [activeDoc, highlights, focusPins]);
 
   // Stream-import local PDF files directly as disk-backed Blobs (supports 100 MB+ & 1,000+ page PDFs)
-  const handleImportFiles = async (files: FileList | File[]) => {
+  const handleImportFiles = async (files: FileList | File[], targetFolder?: string) => {
     setImportingPdf(true);
     setImportError(null);
     setImportStatus('Preparing PDF import...');
     try {
+      const folderName = targetFolder?.trim() || 'Library';
       const newlyAdded: LexiconDocument[] = [];
       for (const file of Array.from(files)) {
         if (!file.name.toLowerCase().endsWith('.pdf') && file.type !== 'application/pdf') continue;
         const parsed = await parsePdfDocument(
           file,
-          { fileName: file.name, folder: 'Library' },
+          { fileName: file.name, folder: folderName },
           (msg) => setImportStatus(`${file.name}: ${msg}`)
         );
         setImportStatus(`Saving ${file.name} to local storage...`);
@@ -2676,6 +2692,15 @@ export default function App() {
         }
       },
       closePlugin: () => setActivePluginId(null),
+      shortcuts: settings.shortcuts,
+      setShortcuts: (next) => persistSettings({ ...settings, shortcuts: next }),
+      setRecordingShortcut: (recording) => {
+        recordingShortcutRef.current = recording;
+      },
+      updateDocumentToc: async (docId, toc) => {
+        await updateDocumentMeta(docId, { toc });
+        setDocuments((prev) => prev.map((d) => (d.id === docId ? { ...d, toc } : d)));
+      },
       refreshWorkspace: refreshActiveWorkspace,
     }),
     [
